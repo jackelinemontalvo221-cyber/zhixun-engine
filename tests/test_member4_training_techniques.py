@@ -95,12 +95,11 @@ def test_b_portfolio_keeps_the_platform_tested_core_and_pruning_optional():
     assert "pruned-recent" in [plan["name"] for plan in promoted]
 
 
-def test_a_portfolio_prioritizes_sensor_block_normalization():
+def test_a_portfolio_restores_full_training_without_block_normalization():
     plans = candidate_plans("A", max_candidates=3, max_epochs=20)
-    assert plans[0]["name"] == "gas-block-l2-selected"
-    assert plans[0]["gas_block_norm"] is True
-    assert plans[0]["learning_rate"] == 0.005
-    assert plans[0]["batch_size"] == 32
+    assert plans[0]["name"] == "full-selected"
+    assert any(plan["name"] == "full-balanced" for plan in plans)
+    assert all(not plan.get("gas_block_norm") for plan in plans)
 
 
 def test_c_portfolio_puts_condition_normalized_late_life_first():

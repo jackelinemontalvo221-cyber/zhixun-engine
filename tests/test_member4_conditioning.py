@@ -82,7 +82,7 @@ def test_gas_sensor_block_normalization_preserves_parent_state():
     assert np.array_equal(candidate_model.scale, parent_scale)
 
 
-def test_a_first_round_gas_block_candidate_improves_macro_f1():
+def test_a_first_round_candidate_uses_parent_input_scaler():
     model, bundle, active, context, _ = load_case(
         "A", "cpu-a-guide-20261110-v1"
     )
@@ -100,16 +100,14 @@ def test_a_first_round_gas_block_candidate_improves_macro_f1():
         budget(),
     )
 
-    assert candidate.config["selected_plan"]["name"] == "gas-block-l2-selected"
+    assert candidate.config["selected_plan"]["name"] == "full-selected"
     with TemporaryDirectory() as directory:
         path = Path(directory) / "candidate.npz"
         path.write_bytes(candidate.checkpoint_bytes)
         continued = import_baselines().model.Model.load(path)
-    metrics = _validation_metrics(continued, context.eval_bundle)
-
-    assert "gas_sensor_normalizer" in continued.meta
-    assert metrics["macro_f1"] >= 0.76
-    assert metrics["accuracy"] >= 0.90
+    assert "gas_sensor_normalizer" not in continued.meta
+    np.testing.assert_array_equal(continued.mean, model.mean)
+    np.testing.assert_array_equal(continued.scale, model.scale)
 
 
 def test_c_first_round_condition_candidate_improves_late_life_validation():

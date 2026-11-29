@@ -16,7 +16,6 @@ from member4 import conditioning
 from member4.policy import POLICIES, candidate_plans, policy_hints
 from member4.replay import load_buffer, update_buffer
 from member4.strategy import (
-    A_GAS_BLOCK_POLICY_VERSION,
     C_LATE_LIFE_POLICY_VERSION,
     POLICY_VERSION,
     should_stop_epoch,
@@ -487,7 +486,6 @@ class CandidateTrainer:
             )
         hints["stable_rounds"] = stable_round_streak(getattr(self.context, "round_log", []) or [])
         hints["policy_version"] = {
-            "A": A_GAS_BLOCK_POLICY_VERSION,
             "C": C_LATE_LIFE_POLICY_VERSION,
         }.get(str(dataset_key), POLICY_VERSION)
         return hints

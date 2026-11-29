@@ -36,9 +36,8 @@ POLICIES = {
         "window_mode": "global",
         "weighting": "class_balance",
         "guidance": (
-            "优先比较16个官方传感器块各自8维L2归一化的全量续训候选，"
-            "再比较普通全量1/20 epoch和类别平衡低学习率候选；所有候选保持"
-            "128→32→6 MLP与父检查点。性能没有下降且没有新数据时选择no_update。"
+            "比较全量1个epoch、最多20个epoch，以及类别平衡的低学习率候选；"
+            "性能没有下降且没有新数据时选择no_update。"
         ),
     },
     "B": {
@@ -130,9 +129,12 @@ def policy_hints(dataset_key: str, *, replay_available: bool = False, strategy_s
     result["guidance"] += (
         "稳定且无新数据时，探测资格由成员5执行层校验：每4轮允许1候选1epoch，"
         "CPU至少剩余25%；连续2次实际探测未提升后冷却8轮。"
-        "C 在成绩未降时不因“有新数据”自动执行全量搜索；普通更新至少间隔"
-        "2轮且只跑1个候选，连续2次未上线后冷却3轮。"
     )
+    if str(dataset_key) != "A":
+        result["guidance"] += (
+            "C 在成绩未降时不因“有新数据”自动执行全量搜索；普通更新至少间隔"
+            "2轮且只跑1个候选，连续2次未上线后冷却3轮。"
+        )
     result["replay_available"] = bool(replay_available)
     if strategy_stats:
         result["strategy_history"] = deepcopy(strategy_stats)
@@ -174,16 +176,6 @@ def candidate_plans(
     new_fraction = min(1.0, max(0.0, float(new_fraction)))
     if key == "A":
         plans = [
-            {
-                "name": "gas-block-l2-selected",
-                "action": "retrain_full",
-                "max_epochs": min(20, max_epochs),
-                "learning_rate": 0.005,
-                "batch_size": 32,
-                "gas_block_norm": True,
-                "early_stop_min_epochs": 20,
-                "early_stop_patience": 20,
-            },
             {"name": "full-short", "action": "retrain_full", "max_epochs": min(1, max_epochs)},
             {"name": "full-selected", "action": "retrain_full", "max_epochs": min(20, max_epochs)},
             {
