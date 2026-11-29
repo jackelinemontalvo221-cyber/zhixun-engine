@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from member4 import conditioning
+from member4.head_calibration import output_adjustment
+from member4.hidden_calibration import hidden_adjustment, lifecycle_adjustment
 from member4.policy import POLICIES, candidate_plans, policy_hints
 from member4.replay import load_buffer, update_buffer
 from member4.strategy import (
@@ -220,10 +222,83 @@ def _worst_batch_rmse(targets, predictions, batch_size: int = WORST_BATCH_SIZE):
     return worst
 
 
+def _calibrate_c_head(model, train_x, train_y, validation, full_validation,
+                      previous, previous_worst, parent_metrics, max_regression):
+    try:
+        delta = output_adjustment(model, train_x, train_y)
+    except np.linalg.LinAlgError:
+        return None, None, {"status": "singular_fit"}
+    if delta is None:
+        return None, None, {"status": "insufficient_support_or_step"}
+    refined = deepcopy(model)
+    refined.params["w2"][:, 0] += delta[:-1]
+    refined.params["b2"][0] += delta[-1]
+    refined.validate()
+    pred = conditioning.predict(refined, validation.features)
+    metrics = _metric_scores("regression", validation.targets, pred, ())
+    metrics["nasa_score"] = nasa_asymmetric_score(validation.targets, pred)
+    full = _validation_metrics(refined, full_validation)
+    metrics.update(full_rmse=full["rmse"], full_mae=full["mae"])
+    worst = _worst_batch_rmse(validation.targets, pred)
+    accept = (metrics["full_rmse"] < previous["full_rmse"]
+              and metrics["rmse"] <= previous["rmse"] + 0.1
+              and worst <= previous_worst
+              and _auxiliary_is_safe(metrics, parent_metrics, task_id="C", max_regression=max_regression))
+    audit = {"status": "accepted" if accept else "kept_epoch_checkpoint",
+             "before": dict(previous, worst_batch_rmse=previous_worst),
+             "after": dict(metrics, worst_batch_rmse=worst)}
+    return (refined, pred, audit) if accept else (None, None, audit)
+
+
 def _better(value: float, current: float | None, direction: str) -> bool:
     if current is None:
         return True
     return value > current if direction == "maximize" else value < current
+
+
+def _repair_c_hidden(model, train_x, train_y, validation, full_validation,
+                     before, parent_metrics, max_regression, context, *, lifecycle=False):
+    """Validate a small hidden-layer step against the actual selected checkpoint."""
+    targets = np.asarray(full_validation.targets)
+    bands = ((targets > 200) & (targets <= 300), targets > 300)
+    if min(mask.sum() for mask in bands) < 32:
+        return None, None, {"status": "insufficient_validation_support"}
+    adjust = lifecycle_adjustment if lifecycle else hidden_adjustment
+    delta = adjust(model, train_x, train_y)
+    if delta is None:
+        return None, None, {"status": "insufficient_training_support"}
+
+    def long_rmse(pred):
+        errors = (pred - targets)**2
+        return [float(np.sqrt(errors[mask].mean())) for mask in bands]
+
+    previous_long = long_rmse(conditioning.predict(model, full_validation.features))
+    audit = {"status": "kept_checkpoint", "before": before,
+             "long_rmse_before": previous_long, "steps": []}
+    fractions = (1., .5, .25, .125) if lifecycle else (.5, .25, .125, .0625)
+    late_limit = before["rmse"] if lifecycle else before["rmse"] + .1
+    for fraction in fractions:
+        if _wall_expired(context):
+            break
+        refined = deepcopy(model)
+        refined.params["w1"] += fraction * delta[:-1]
+        refined.params["b1"] += fraction * delta[-1]
+        refined.validate()
+        full_pred = conditioning.predict(refined, full_validation.features)
+        current_long = long_rmse(full_pred)
+        full = _metric_scores("regression", targets, full_pred, ())
+        pred = conditioning.predict(refined, validation.features)
+        metrics = _metric_scores("regression", validation.targets, pred, ())
+        worst = _worst_batch_rmse(validation.targets, pred)
+        metrics.update(full_rmse=full["rmse"], full_mae=full["mae"], worst_batch_rmse=worst)
+        audit["steps"].append(dict(fraction=fraction, long_rmse=current_long, **metrics))
+        if (full["rmse"] < before["full_rmse"] and all(a <= b for a, b in zip(current_long, previous_long))
+                and metrics["rmse"] <= late_limit and worst <= before["worst_batch_rmse"] + .25
+                and _auxiliary_is_safe(metrics, parent_metrics, task_id="C", max_regression=max_regression)):
+            metrics["nasa_score"] = nasa_asymmetric_score(validation.targets, pred)
+            audit.update(status="accepted", fraction=fraction, after=metrics)
+            return refined, pred, audit
+    return None, None, audit
 
 
 def _auxiliary_is_safe(
@@ -339,6 +414,18 @@ def _augment(x, y, mode: str):
         np.concatenate([x] + [item[0] for item in copies], axis=0),
         np.concatenate([y] + [item[1] for item in copies], axis=0),
     )
+
+
+def _long_horizon_units(targets, groups):
+    """Count engines with repeated long-life observations, excluding singleton row IDs."""
+    if groups is None or len(groups) != len(targets):
+        return 0
+    labels = np.asarray(groups, dtype=object)[np.asarray(targets) > 300]
+    counts = {}
+    for label in labels:
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    return sum(count >= 2 for count in counts.values())
 
 
 def _wall_expired(context, reserve: float = DEFAULT_WALL_RESERVE_SECONDS) -> bool:
@@ -901,11 +988,24 @@ class CandidateTrainer:
         parent_path = Path(self.context.checkpoint_path)
         total_row_epochs = 0
         total_cpu = 0.0
-        for plan in plans:
+        for slot, plan in enumerate(plans, start=1):
             if _wall_expired(self.context):
                 break
             budget.begin_training_trial()
             started = time.process_time()
+            replaced_plan = None
+            if (parent_full_metrics is not None and metric_name == "rmse"
+                    and (getattr(self.context, "round_index", None) or 0) > 1
+                    and slot == len(plans) and selected is not None and not selected_safe
+                    and selected_metrics["rmse"] < parent_score
+                    and selected_metrics["full_rmse"] > parent_full_metrics["rmse"]):
+                # The earlier candidate helped late life but failed the full-life audit.
+                # Spend the remaining slot on a small update from the same parent.
+                replaced_plan = plan["name"]
+                plan = {"name": "condition-anchored-short", "action": "retrain_full",
+                        "max_epochs": min(3, max_epochs), "learning_rate": .0001,
+                        "anchor_lambda": .001, "condition_norm": True,
+                        "condition_clusters": 6, "condition_sensor_clip": 2.5}
             worst_penalty = float(plan.get("worst_penalty", 0.0))
             trial = {
                 "name": plan["name"],
@@ -916,6 +1016,8 @@ class CandidateTrainer:
             }
             if plan.get("data_mode"):
                 trial["data_mode"] = plan["data_mode"]
+            if replaced_plan is not None:
+                trial["replaced_plan"] = replaced_plan
             if worst_penalty > 0:
                 trial["worst_penalty"] = worst_penalty
             epoch_best = None
@@ -1022,27 +1124,56 @@ class CandidateTrainer:
                             "swa", "anchor_lambda", "augment"):
                     if key in plan:
                         trial[key] = plan[key]
+                curriculum = (plan["name"] == "condition-full-lifecycle"
+                              and getattr(self.context, "round_index", None) == 1
+                              and plan["max_epochs"] >= 14
+                              and np.any(train_y <= 300))
+                if curriculum:
+                    train_units = _long_horizon_units(train_y, train_groups)
+                    validation_units = _long_horizon_units(full_validation.targets, full_validation.group_ids)
+                    # Repeated rows from one trajectory cannot establish transfer across engines.
+                    curriculum = train_units >= 2 and validation_units >= 2
+                    trial["curriculum_support"] = {"train_units_above_300": train_units,
+                                                   "validation_units_above_300": validation_units,
+                                                   "eligible": curriculum}
+                epoch_x, epoch_y, epoch_weights = train_x, train_y, sample_weight
+                warm_epochs = 9
+                if curriculum:
+                    horizon = train_y <= 300
+                    epoch_x, epoch_y, epoch_weights = train_x[horizon], train_y[horizon], None
+                    model.meta["learning_rate"] = .012
+                    trial.update(swa=False, learning_rate=.012, weighting="late_then_full")
+                    trial["curriculum"] = {"warm_epochs": warm_epochs, "max_warm_rul": 300,
+                                           "warm_rows": len(epoch_y), "warm_lr": .012,
+                                           "full_lr": .003, "long_weight": .5}
+                    plan = dict(plan, swa=False, learning_rate=.012, weighting="late_then_full",
+                                curriculum=trial["curriculum"], correction_learning_rate=.003)
                 for epoch in range(1, plan["max_epochs"] + 1):
                     if _wall_expired(self.context):
                         break
-                    if epoch == 9 and plan.get("condition_norm") and plan.get("weighting") == "c_lifecycle":
+                    if curriculum and epoch == warm_epochs + 1:
+                        epoch_x, epoch_y = train_x, train_y
+                        epoch_weights = np.where(train_y <= LATE_LIFE_MAX_RUL, 1., .5)
+                        model.meta["learning_rate"] = .003
+                    elif not curriculum and epoch == 9 and plan.get("condition_norm") and plan.get("weighting") == "c_lifecycle":
                         sample_weight, residual = conditioning.long_life_training_weights(
                             model, train_x, train_y, sample_weight
                         )
                         trial["training_high_rul_residual"] = residual
+                        epoch_weights = sample_weight
                         if "correction_learning_rate" in plan:
                             model.meta["learning_rate"] = plan["correction_learning_rate"]
                             trial["correction_learning_rate"] = model.meta["learning_rate"]
                     losses = model.fit(
-                        train_x,
-                        train_y,
+                        epoch_x,
+                        epoch_y,
                         1,
-                        sample_weight=sample_weight,
+                        sample_weight=epoch_weights,
                         anchor_params=anchor_params if use_anchor else None,
                         anchor_lambda=anchor_lambda if use_anchor else 0.0,
                     )
-                    total_row_epochs += len(train_x)
-                    if plan.get("swa"):
+                    total_row_epochs += len(epoch_x)
+                    if plan.get("swa") and not curriculum:
                         snapshots.append(
                             {name: value.copy() for name, value in model.params.items()}
                         )
@@ -1103,7 +1234,7 @@ class CandidateTrainer:
                     )
                     selection_score = _selection_score(validation.task_id, mean_delta, parent_full_metrics,
                                                        metrics, group_info, worst_penalty, parent_worst_batch, worst_batch)
-                    if _prefer_candidate(
+                    if (not curriculum or epoch > warm_epochs) and _prefer_candidate(
                         selection_score,
                         gate_safe,
                         epoch_best_selection,
@@ -1253,6 +1384,50 @@ class CandidateTrainer:
                             trial["degraded_delta"] = swa_group["degraded_delta"]
                             trial["group_count"] = swa_group["group_count"]
                         trial["swa"]["selected"] = True
+                if (not curriculum and plan["name"] == "condition-full-lifecycle" and metric_name == "rmse"
+                        and getattr(self.context, "round_index", None) == 1
+                        and epoch_best_safe and trial["epochs_run"] >= 9
+                        and not _wall_expired(self.context)):
+                    refined, predictions, audit = _calibrate_c_head(
+                        epoch_best, train_x, train_y, validation, full_validation,
+                        trial["best_metrics"], trial["worst_batch_rmse"], parent_metrics, max_regression,
+                    )
+                    trial["output_calibration"] = audit
+                    for repair_key in ("residual_repair", "lifecycle_repair"):
+                        if _wall_expired(self.context):
+                            break
+                        current = refined if refined is not None else epoch_best
+                        before = (audit["after"] if refined is not None else
+                                  dict(trial["best_metrics"], worst_batch_rmse=trial["worst_batch_rmse"]))
+                        repaired, repaired_predictions, repair_audit = _repair_c_hidden(
+                            current, train_x, train_y, validation, full_validation,
+                            before, parent_metrics, max_regression, self.context,
+                            lifecycle=(repair_key == "lifecycle_repair"),
+                        )
+                        trial[repair_key] = repair_audit
+                        if repaired is not None:
+                            refined, predictions, audit = repaired, repaired_predictions, repair_audit
+                    if refined is not None:
+                        epoch_best = refined
+                        metrics = dict(audit["after"])
+                        worst = metrics.pop("worst_batch_rmse")
+                        epoch_best_metric = metrics["rmse"]
+                        epoch_best_selection = _selection_score(
+                            "C", parent_score - epoch_best_metric, parent_full_metrics,
+                            metrics, None, 0, parent_worst_batch, worst,
+                        )
+                        trial.update(best_metrics=metrics, worst_batch_rmse=worst,
+                                     worst_batch_delta=parent_worst_batch - worst,
+                                     selection_score=epoch_best_selection)
+                        groups = _group_deltas(refined, parent_model, validation, metric_name, direction,
+                                               predictions, parent_predictions)
+                        if groups:
+                            trial.update(worst_group=groups["worst_group"],
+                                         worst_group_score=groups["worst_score"],
+                                         worst_group_delta=groups["worst_delta"],
+                                         degraded_group=groups["degraded_group"],
+                                         degraded_delta=groups["degraded_delta"],
+                                         group_count=groups["group_count"])
             except BudgetExceeded:
                 raise
             except Exception as exc:

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from member4.trainer import CandidateTrainer, _assert_parent_architecture
+from member4.trainer import CandidateTrainer, _assert_parent_architecture, _long_horizon_units
 from member4.policy import candidate_plans
 from zhixun_harness.budget import BudgetState
 from zhixun_harness.codec import bind_stage, normalize_stage
@@ -431,6 +431,46 @@ def test_c_adaptive_candidate_uses_condition_normalization():
     assert candidate.config["selected_plan"]["condition_norm"] is True
     assert candidate.config["selected_plan"]["weighting"] == "c_lifecycle"
     assert "condition_normalizer" in continued.meta
+
+
+def test_long_horizon_support_counts_engines_instead_of_rows():
+    targets = np.array([300, 301, 302, 303, 304])
+    assert _long_horizon_units(targets, ["early", "a", "a", "a", ""]) == 1
+    assert _long_horizon_units(targets, ["early", "a", "b", "a", "b"]) == 2
+    assert _long_horizon_units(targets, ["r0", "r1", "r2", "r3", "r4"]) == 0
+    assert _long_horizon_units(targets, ()) == 0
+
+
+def test_c_full_first_round_selects_an_epoch_after_long_life_rows_return():
+    model, bundle, active, context, _ = load_case(*PACKAGES[2])
+    context.round_index = 1
+    candidate = make_trainer(context).train_candidate(
+        bundle, make_decision(action="adaptive_update", seed=model.meta["seed"],
+                              max_candidates=1, max_epochs=14), active, budget(),
+    )
+    trial = candidate.config["trials"][0]
+    assert trial["curriculum_support"]["eligible"]
+    assert trial["curriculum"]["warm_rows"] == int((bundle.targets <= 300).sum())
+    assert trial["curriculum"]["warm_epochs"] < trial["best_epoch"] <= 14
+    assert candidate.config["weighting"] == "late_then_full"
+    assert candidate.config["swa"] is False
+
+
+def test_c_shift_short_update_passes_existing_gate_with_two_slots(tmp_path, monkeypatch):
+    from member2 import compare
+    from member4.policy import POLICIES
+
+    monkeypatch.setitem(POLICIES["C"], "max_candidates", 2)
+    monkeypatch.setattr(compare, "_PREPARED", {})
+    checkpoint, initial, stages = compare.stream_c(Path(PACKAGES[2][1]), 5, tmp_path)
+    rows = compare.run(
+        "m2_adaptive", "C", (checkpoint, initial, stages[:2]), 5, tmp_path,
+        budget_cfg={"max_training_trials_per_stage": 2},
+    )
+    assert rows[0]["plan"] == "condition-full-lifecycle"
+    assert rows[1]["error"] is None
+    assert rows[1]["plan"] == "condition-anchored-short"
+    assert rows[1]["gate"] == "promote"
 
 
 def test_strategy_history_can_promote_optional_replay_candidate():
