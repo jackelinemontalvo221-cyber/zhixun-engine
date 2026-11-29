@@ -429,6 +429,22 @@ def _long_horizon_units(targets, groups):
     return sum(count >= 2 for count in counts.values())
 
 
+def _short_lifecycle_refresh(bundle, validation, reference, current_rmse):
+    """Protect an established late-life gain when the validation tail is missing."""
+    at_activation = (reference or {}).get("at_activation") or {}
+    previous = at_activation.get("rmse")
+    if not isinstance(previous, (float, int)) or not np.isfinite(previous):
+        return False
+    if not 0 < current_rmse <= .90 * previous:
+        return False
+    if not (LATE_LIFE_MAX_RUL < np.max(validation.targets) <= 300):
+        return False
+    if bundle.feature_count != conditioning.FEATURE_COUNT or _long_horizon_units(bundle.targets, bundle.group_ids) < 2:
+        return False
+    settings = np.round(bundle.features[:, conditioning.SETTINGS_START:])
+    return bool(np.all(settings == settings[0]))
+
+
 def _wall_expired(context, reserve: float = DEFAULT_WALL_RESERVE_SECONDS) -> bool:
     """True when the platform wall clock is too close to start more training."""
     method = getattr(context, "wall_expired", None)
@@ -968,6 +984,14 @@ class CandidateTrainer:
         parent_model = import_baselines().model.Model.load(self.context.checkpoint_path)
         parent_predictions = conditioning.predict(parent_model, validation.features)
         parent_metrics = _validation_metrics(parent_model, validation, predictions=parent_predictions)
+        if (str(bundle.task_id) == "C" and max_candidates == 1 and max_epochs > 1
+                and (getattr(self.context, "round_index", None) or 0) > 1
+                and plans[0]["name"] == "condition-full-lifecycle"
+                and _short_lifecycle_refresh(bundle, full_validation, getattr(self.context, "reference", None),
+                                             parent_metrics["rmse"])):
+            plans = [dict(plans[0], name="condition-lifecycle-short",
+                          max_epochs=min(3, max_epochs), learning_rate=.0001,
+                          anchor_lambda=.001, swa=False)]
         if (str(bundle.task_id) == "C" and max_candidates == max_epochs == 1
                 and (getattr(self.context, "round_index", None) or 0) > 1
                 and plans[0]["name"] == "light-recent"

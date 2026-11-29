@@ -123,6 +123,32 @@ def test_check_upload_limits_rejects_too_many_files(tmp_path):
         check_upload_limits(tmp_path, "state", {})
 
 
+def test_candidate_cap_and_zero_upload_quota(tmp_path):
+    path = tmp_path / "checkpoint.npz"
+    with path.open("wb") as stream:
+        stream.truncate(64 * 1024**2 + 1)
+    with pytest.raises(StageDataError, match="67108864"):
+        check_upload_limits(tmp_path, "candidate", {"artifact_bytes": 512 * 1024**2})
+    path.write_bytes(b"x")
+    with pytest.raises(StageDataError, match="limit is 0"):
+        check_upload_limits(tmp_path, "candidate", {"candidate_upload_bytes_per_round": 0})
+
+
+def test_cpu_budget_stop_finishes_round_with_parent(tmp_path, monkeypatch):
+    class ExpensiveTraining(_Pipeline):
+        def train_candidate(self, bundle, decision, active, budget):
+            budget.check_cpu(budget.limits["cpu_seconds"] + 1)
+
+    rnd = _make_round(tmp_path, monkeypatch, wall_seconds=None)
+    result = run_round(rnd, pipeline=ExpensiveTraining("adaptive_update", {
+        "max_candidates": 1, "max_epochs": 1, "seed": 42,
+    }), evaluator=_Evaluator(), config=load_config("configs/harness.full.json"))
+    assert result["final_action"] == "no_update"
+    assert result["selected_artifact_id"] == rnd.parent.artifact_id
+    assert result["candidate"] is None and result["evaluation"] is None
+    assert "cpu_seconds" in result["decision"].rationale
+
+
 def test_run_round_keeps_parent_instead_of_training_when_wall_is_gone(tmp_path, monkeypatch):
     rnd = _make_round(tmp_path, monkeypatch, wall_seconds=0)
     pipeline = _Pipeline(
@@ -294,14 +320,14 @@ def test_unknown_rpc_outcome_is_never_papered_over(tmp_path, monkeypatch):
 
 
 def test_long_chinese_rationale_fits_the_byte_limit():
-    from zhixun_harness.round_runner import TEXT_LIMIT, _fit, _keep_for_wall
+    from zhixun_harness.round_runner import TEXT_LIMIT, _fit, _keep_for_budget
 
     text = "漂" * 4000  # 12000 bytes
     assert len(_fit(text).encode("utf-8")) <= TEXT_LIMIT
     decision = Decision(decision_id="dec-x", task_id="t", stage_id="s", attempt_id="a", based_on="d",
                         action="finetune", params={"epochs": 1, "seed": 1}, rationale=text,
                         estimated_cost={"cpu_seconds": 0.0, "tokens": 0, "label_quota": 0})
-    kept = _keep_for_wall(decision)
+    kept = _keep_for_budget(decision, "wall_seconds")
     assert len(kept.rationale.encode("utf-8")) <= TEXT_LIMIT and kept.rationale.endswith(WALL_RATIONALE)
 
 

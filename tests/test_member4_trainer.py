@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from member4.trainer import CandidateTrainer, _assert_parent_architecture, _long_horizon_units
+from member4.trainer import CandidateTrainer, _assert_parent_architecture, _long_horizon_units, _short_lifecycle_refresh
 from member4.policy import candidate_plans
 from zhixun_harness.budget import BudgetState
 from zhixun_harness.codec import bind_stage, normalize_stage
@@ -27,6 +27,26 @@ PACKAGES = [
     ("B", "cpu-b-rul-20261110-v1"),
     ("C", "cpu-c-guide-20261110-v1"),
 ]
+
+
+@pytest.mark.parametrize("reference,current,val_max,groups,setting,expected", [
+    (40., 36., 300., ("a", "a", "b", "b"), 0., True),
+    (40., 39., 300., ("a", "a", "b", "b"), 0., False),
+    (None, 30., 250., ("a", "a", "b", "b"), 0., False),
+    (40., 30., 301., ("a", "a", "b", "b"), 0., False),
+    (40., 30., 200., ("a", "a", "b", "b"), 0., False),
+    (40., 30., 250., ("a", "a", "b", "c"), 0., False),
+    (40., 30., 250., ("a", "a", "b", "b"), 1., False),
+])
+def test_short_refresh_requires_comparable_late_life_gain_and_missing_tail(
+        reference, current, val_max, groups, setting, expected):
+    features = np.zeros((4, 24))
+    features[-1, -1] = setting
+    bundle = SimpleNamespace(features=features, feature_count=24, group_ids=groups,
+                             targets=np.array([301, 302, 301, 302]))
+    validation = SimpleNamespace(targets=np.array([100, val_max]))
+    history = {"at_activation": {"rmse": reference}} if reference is not None else {}
+    assert _short_lifecycle_refresh(bundle, validation, history, current) is expected
 
 
 def make_decision(*, action="finetune", seed=42, **params) -> Decision:

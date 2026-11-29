@@ -331,9 +331,12 @@ def _seed_state(root: Path, dataset_key: str, *, lineage: list, reference: dict 
 
 
 def _rollback_round(tmp_path, monkeypatch, *, parent: Path, target: Path, lineage: bool = True,
-                    config_name="configs/harness.full.json", trial=None, answer=None, copies=()):
+                    config_name="configs/harness.full.json", trial=None, answer=None, copies=(),
+                    key="A", projection=None):
     monkeypatch.setenv("CONTEST_WORK", str(tmp_path / "work"))
-    start = build_start(2)
+    start = build_start(2, key)
+    if projection is not None:
+        start["task_contract"]["public_projection"] = projection
     _use_parent(start, parent)
     parent_sha = start["parent_checkpoint_sha256"]
     receipt, payloads = artifact_receipt("model-1", target)
@@ -343,7 +346,7 @@ def _rollback_round(tmp_path, monkeypatch, *, parent: Path, target: Path, lineag
     entries.append({"artifact_id": "parent-1", "checkpoint_sha256": parent_sha, "round": 1,
                     "source": "promote", "metrics": {"macro_f1": 0.95}})
     start["state_path"] = str(_seed_state(
-        tmp_path / "state-in", "A", lineage=entries,
+        tmp_path / "state-in", key, lineage=entries,
         # the parent scored 0.95 when it went live; it is far worse now -> severe
         reference={"checkpoint_sha256": parent_sha, "at_activation": {"macro_f1": 0.95}}, copies=copies))
     answer = answer or json.dumps({"action": "rollback", "params": {"target_artifact_id": "model-1"},
@@ -359,6 +362,63 @@ def _rollback_round(tmp_path, monkeypatch, *, parent: Path, target: Path, lineag
     result = run_round(rnd, config=config)
     record = json.loads(Path(result["record"]["path"]).read_text(encoding="utf-8"))
     return result, record, host
+
+
+@pytest.mark.parametrize("parent_value,old_value,expected", [
+    (110., 240., "keep"),  # Full-life RMSE of the old model beats parent's late RMSE.
+    (110., 50., "keep"),   # Late RMSE improves, full-life RMSE regresses.
+    (500., 110., "rollback"),
+])
+def test_c_rollback_compares_both_models_on_both_horizons(
+    tmp_path, monkeypatch, parent_value, old_value, expected
+):
+    from zhixun_harness.official import import_baselines
+    package = PACKAGES["C"]
+    checkpoints = []
+    for folder, value in (("parent", parent_value), ("old", old_value)):
+        model = import_baselines().model.Model.load(package / "checkpoint.npz")
+        model.params["w2"].fill(0.)
+        model.params["b2"].fill((value - model.meta["target_mean"]) / model.meta["target_scale"])
+        path = tmp_path / folder / "checkpoint.npz"
+        path.parent.mkdir()
+        model.save(path)
+        checkpoints.append(path)
+    projection = {}
+    for split in ("train", "validation"):
+        path = tmp_path / f"{split}.jsonl"
+        rows = read_jsonl(package / "public" / path.name, limit=20)
+        for index, row in enumerate(rows):
+            row["answer"] = 0 if index < 2 else 250
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        projection[split + "_path"] = str(path)
+    result, _, host = _rollback_round(
+        tmp_path, monkeypatch, parent=checkpoints[0], target=checkpoints[1],
+        key="C", projection=projection, trial={"force_rollback_round": 2},
+    )
+    assert result["final_action"] == expected
+    assert host.record["selected_artifact_id"] == ("model-1" if expected == "rollback" else "parent-1")
+    rollback = result["rollback"]
+    assert rollback["baseline_metrics"]["rmse"] == pytest.approx(parent_value)
+    assert rollback["restored_metrics"]["rmse"] == pytest.approx(old_value)
+    assert rollback["restored_metrics"]["full_rmse"] == pytest.approx(
+        (.1 * old_value**2 + .9 * (250 - old_value)**2) ** .5)
+
+
+@pytest.mark.parametrize("broken", ["unreadable", "permuted_features"])
+def test_invalid_historical_checkpoint_keeps_parent(tmp_path, monkeypatch, broken):
+    from zhixun_harness.official import import_baselines
+    parent = PACKAGE / "checkpoint.npz"
+    target = tmp_path / "old.npz"
+    if broken == "unreadable":
+        target.write_bytes(b"invalid historical model")
+    else:
+        model = import_baselines().model.Model.load(parent)
+        model.meta["paths"].reverse()
+        model.save(target)
+    result, _, host = _rollback_round(tmp_path, monkeypatch, parent=parent, target=target)
+    assert result["rollback"]["gate"] == "invalid"
+    assert result["final_action"] == "keep"
+    assert host.record["selected_artifact_id"] == "parent-1"
 
 
 def test_rollback_restores_an_earlier_active_model_when_it_is_better(tmp_path, monkeypatch):

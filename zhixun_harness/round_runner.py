@@ -41,6 +41,7 @@ from member5.record import write_round_record
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 MAX_UPLOAD_FILES = 64
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+MAX_CANDIDATE_BYTES = 64 * 1024 * 1024
 WALL_RATIONALE = " [wall-clock reserve reached: keep parent]"
 
 
@@ -71,10 +72,11 @@ def check_upload_limits(directory, kind: str, limits: dict | None) -> None:
     values = limits or {}
     byte_key = "artifact_bytes" if kind == "candidate" else "state_bytes"
     per_round_key = f"{kind}_upload_bytes_per_round"
-    limit = min(
-        int(values.get(byte_key) or MAX_UPLOAD_BYTES),
-        int(values.get(per_round_key) or MAX_UPLOAD_BYTES),
-    )
+    caps = [int(values[key]) if values.get(key) is not None else MAX_UPLOAD_BYTES
+            for key in (byte_key, per_round_key)]
+    if kind == "candidate":
+        caps.append(MAX_CANDIDATE_BYTES)
+    limit = min(caps)
     total = sum(item.stat().st_size for item in files)
     if total > limit:
         raise StageDataError(f"{kind} upload is {total} bytes; limit is {limit}")
@@ -174,12 +176,13 @@ def _fit(text, limit: int = TEXT_LIMIT, empty: str = "（无）") -> str:
     return data[: limit - 3].decode("utf-8", errors="ignore") + "..."
 
 
-def _keep_for_wall(decision):
+def _keep_for_budget(decision, name):
+    note = WALL_RATIONALE if name == "wall_seconds" else f" [budget.{name} exhausted: keep parent]"
     return replace(
         decision,
         action="no_update",
         params={},
-        rationale=_fit(decision.rationale, TEXT_LIMIT - len(WALL_RATIONALE.encode("utf-8"))) + WALL_RATIONALE,
+        rationale=_fit(decision.rationale, TEXT_LIMIT - len(note.encode("utf-8"))) + note,
     )
 
 
@@ -237,28 +240,62 @@ def _restore_and_gate(rnd, active, decision, lineage, bundle, eval_bundle, curre
     restored_root = rnd.restore_artifact(target_id, restore_dir)
     restored_path = Path(restored_root) / checkpoint_relative
     restored_sha256 = file_sha256(restored_path)
-    restored_model = import_baselines().model.Model.load(restored_path)
+    if restored_sha256 != _checkpoint_sha(receipt):
+        raise DecisionError("restored checkpoint digest does not match its receipt")
+    from zipfile import BadZipFile
+    model_class = import_baselines().model.Model
+    try:
+        restored_model = model_class.load(restored_path)
+    except (ValueError, KeyError, TypeError, OSError, EOFError, BadZipFile) as exc:
+        raise DecisionError("invalid historical checkpoint") from exc
     if restored_model.meta.get("task") != bundle.task_type:
         raise DecisionError("rollback artifact task does not match this round")
-    if len(restored_model.meta.get("paths") or []) != bundle.feature_count:
+    parent_path = rnd.parent.path(rnd.parent.descriptor["checkpoint_paths"][0])
+    parent_paths = model_class.load(parent_path).meta["paths"]
+    if len(parent_paths) != bundle.feature_count or restored_model.meta["paths"] != parent_paths:
         raise DecisionError("rollback artifact feature schema does not match this round")
     if bundle.task_type == "classification" and list(bundle.classes) != list(
         restored_model.meta.get("classes") or []
     ):
         raise DecisionError("rollback artifact classes do not match this round")
-    if restored_sha256 != _checkpoint_sha(receipt):
-        raise DecisionError("restored checkpoint digest does not match its receipt")
     requested_sha = decision.params.get("target_checkpoint_sha256")
     if requested_sha is not None and restored_sha256 != _digest(requested_sha):
         raise DecisionError("restored checkpoint digest does not match rollback target")
 
     metric = gate.get("metric_name")
-    restored_metrics = checkpoint_metrics(restored_path, eval_bundle) if eval_bundle is not None else {}
     against = dict(baseline if baseline is not None else (current or {}))
+    parent_scores = dict(current or {})
+    if eval_bundle is not None and str(bundle.task_id) == "C" and bundle.task_type == "regression":
+        from member4.validation import late_life_bundle
+        from member5.evaluator import evaluate_checkpoint
+
+        late = late_life_bundle(eval_bundle)
+        if late.sample_count < int(gate.get("min_samples", 1)):
+            raise DecisionError("too few late-life validation samples for rollback")
+
+        def paired_metrics(path):
+            scores = evaluate_checkpoint(path, late)
+            full = evaluate_checkpoint(path, eval_bundle)
+            scores.update(full_rmse=full["rmse"], full_mae=full["mae"])
+            scores.update({k: full[k] for k in ("rmse_rul_201_300", "rmse_rul_gt_300") if k in full})
+            return scores
+
+        restored_metrics = paired_metrics(restored_path)
+        parent_scores = paired_metrics(parent_path)
+        if compared_with == "parent":
+            against = parent_scores
+    else:
+        restored_metrics = checkpoint_metrics(restored_path, eval_bundle) if eval_bundle is not None else {}
     if restored_metrics and metric in against:
-        verdict, delta, reasons = compare_metrics(
-            against, restored_metrics, metric_name=metric, direction=gate.get("direction", "maximize"),
-            min_delta=_gate_value(gate, "min_delta", 0.0), max_regression=_gate_value(gate, "max_regression", 0.02))
+        limits = dict(metric_name=metric, direction=gate.get("direction", "maximize"),
+                      min_delta=_gate_value(gate, "min_delta", 0.0),
+                      max_regression=_gate_value(gate, "max_regression", 0.02))
+        verdict, delta, reasons = compare_metrics(against, restored_metrics, **limits)
+        if compared_with == "candidate" and "full_rmse" in parent_scores and verdict == "promote":
+            parent_gate, _, parent_reasons = compare_metrics(parent_scores, restored_metrics, **limits)
+            if parent_gate != "promote":
+                verdict = parent_gate
+                reasons = (*reasons, "restored checkpoint did not pass the parent gate", *parent_reasons)
     else:
         verdict, delta, reasons = "keep", 0.0, ("no labeled validation: cannot show the old model is better",)
     selected = verdict == "promote" or bypass
@@ -272,7 +309,7 @@ def _restore_and_gate(rnd, active, decision, lineage, bundle, eval_bundle, curre
         "previous_artifact_id": active.stage_id,
         "restore_dir": Path(restored_root).name,
         "predict_argv": list(descriptor.get("predict_argv") or []),
-        "parent_metrics": dict(current or {}),
+        "parent_metrics": parent_scores,
         "baseline_metrics": against,
         "compared_with": compared_with,
         "restored_metrics": restored_metrics,
@@ -587,10 +624,10 @@ def _run(run, pipeline, evaluator) -> dict:
                           "frame_artifacts": [item.get("artifact_id") for item in rnd.artifacts][:20]}
     if (
         context is not None
-        and decision.action not in ("no_update", "rollback")
+        and decision.action != "no_update"
         and context.wall_expired()
     ):
-        decision = _keep_for_wall(decision)
+        decision = _keep_for_budget(decision, "wall_seconds")
         run.decision = decision
 
     candidate = None
@@ -629,11 +666,13 @@ def _run(run, pipeline, evaluator) -> dict:
                 bundle, candidate, active, context.gate if context else config.gate, eval_bundle=eval_bundle
             )
         except BudgetExceeded as exc:
-            if exc.detail.get("name") != "wall_seconds":
+            limit_name = exc.detail.get("name")
+            if limit_name not in ("wall_seconds", "cpu_seconds", "max_candidates_per_stage",
+                                  "max_training_trials_per_stage", "label_quota"):
                 raise
             # The model call already happened.  Keep the parent and finish the
             # round instead of being killed mid-training with no ack.
-            decision = _keep_for_wall(decision)
+            decision = _keep_for_budget(decision, limit_name)
             run.decision = decision
             candidate = None
             evaluation = None
