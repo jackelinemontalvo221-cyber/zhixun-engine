@@ -177,15 +177,15 @@ def test_early_stopping_waits_for_minimum_and_patience():
 def test_candidate_portfolio_uses_bounded_idle_search():
     plans = candidate_plans("C", max_candidates=2, max_epochs=10)
     assert [item["name"] for item in plans] == [
-        "condition-late-life-selected",
+        "condition-full-lifecycle",
         "full-selected",
     ]
     assert plans[0]["condition_norm"] is True
-    assert plans[0]["max_training_rul"] == 300
+    assert plans[0]["weighting"] == "c_lifecycle"
     assert plans[0]["condition_clusters"] == 6
     assert "input_refit" not in plans[1]
     assert POLICIES["C"]["idle_max_candidates"] == 1
-    assert POLICIES["C"]["idle_max_epochs"] == 20
+    assert POLICIES["C"]["idle_max_epochs"] == 14
 
 
 def test_qwen_evidence_removes_duplicate_audit_fields():

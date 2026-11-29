@@ -110,10 +110,14 @@ class OfficialPredictor:
                 }
                 for label, score in zip(model.meta["classes"], probabilities)
             ]
-        if sample.task == "regression" and model.meta.get("condition_normalizer"):
+        if sample.task == "regression" and (
+            model.meta.get("condition_normalizer") or model.meta.get("bearing_normalizer")
+        ):
             from member4.conditioning import predict as condition_predict
 
-            values = package.data.flatten(sample.inputs)[1]
+            paths, values = package.data.flatten(sample.inputs)
+            if paths != model.meta["paths"]:
+                raise EvaluationError("prediction feature schema differs from checkpoint")
             prediction = condition_predict(model, np.asarray([values], dtype=float))
             return {"value": float(max(0.0, np.asarray(prediction).reshape(-1)[0]))}
         return package.predict.predict(model, sample.inputs)["outputs"]

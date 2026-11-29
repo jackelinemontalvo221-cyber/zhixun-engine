@@ -90,6 +90,7 @@ def test_full_b_candidate_continues_parent_architecture(monkeypatch, tmp_path):
     transform = selected.get("transform") or {}
     assert transform.get("kind") in (None, "prune_hidden")
     assert selected["name"] in {
+        "bearing-robust-full",
         "recent-short",
         "recent-selected",
         "recent-long",

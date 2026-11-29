@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 
 from member4.strategy import collapse_plan_prefixes
-from member4.validation import TRAIN_RUL_HORIZON
 
 
 # Candidate plans are still anchored to the official parent checkpoint: they may
@@ -61,9 +60,8 @@ POLICIES = {
         "window_mode": "global",
         "weighting": "none",
         "guidance": (
-            "优先使用全局尾部近期数据；比较结构化剪枝（24→8个隐藏单元，从父模型"
-            "迁移保留权重）与1/3/5个epoch的长短候选，并审计最差轴承（验证集上"
-            "绝对RMSE最大的轴承）。低学习率、低RUL加权、历史回放与全量短续训"
+            "比较全量稳健缩放续训、逐轴承近期续训与全局尾部续训；"
+            "用每根轴承相对父模型的误差变化检查最差退化。剪枝、历史回放"
             "作为备选。无退化时，只要 update_hint 给出 adaptive_update（包括 1 候选"
             "×1 epoch 的轻量搜索和连续稳定后的定期探测），就执行该搜索，由验证"
             "门控拒绝退化候选；只有连续两次同类尝试被拒、预算不足或提示为"
@@ -78,7 +76,7 @@ POLICIES = {
         "probe_failure_limit": 2,
         "probe_cooldown_rounds": 8,
         "idle_max_candidates": 1,
-        "idle_max_epochs": 20,
+        "idle_max_epochs": 14,
         # A new batch alone is not evidence that another 20-epoch search is
         # worthwhile.  Two clean data-driven updates and a short cooldown cap
         # repeated training when the late-life metric has not degraded.
@@ -90,25 +88,19 @@ POLICIES = {
         "metric_direction": "minimize",
         "allowed_actions": ("no_update", "adaptive_update"),
         "max_candidates": 3,
-        "early_stop_min_epochs": 20,
-        "early_stop_patience": 20,
-        # The late-life curve is non-monotone and its best checkpoint has varied
-        # between epochs 10 and 18.  Run the bounded 20-epoch search rather than
-        # stopping on an early healthy-life fluctuation.
+        "early_stop_min_epochs": 14,
+        "early_stop_patience": 14,
         "max_epochs": 20,
         "window_ratio": 0.2,
         "window_mode": "global",
         "weighting": "none",
         "guidance": (
-            "正式C隐藏测试只在截断序列的最后观测上评分，因此训练公开训练集"
-            "RUL≤300的末期数据，并在RUL≤200的验证切片上逐epoch选择、门控和审计"
-            "最差unit；仍从官方父检查点续训。候选使用当前样本settings识别6个"
-            "工况、分工况标准化并截断传感器z值到±2.5，学习率0.012，最多20个"
-            "epoch。必须沿用父检查点的mean/scale，不得重拟合输入标准化；完整"
-            "生命周期RMSE只作为独立非退化审计，不得与末期RMSE直接比较。不得"
-            "使用发动机编号、循环号、历史窗口或隐藏集统计量。无退化且没有新数据"
-            "时不训练；有新增数据也最多每2轮做一次1候选×20epoch的有界更新，"
-            "连续2次无提升后冷却3轮。"
+            "首轮沿用官方父检查点；RUL超过200的行初始权重为0.35。第9个epoch前"
+            "用训练行核对高预测区的残差，对真实长寿命行和明显高估的末期行分别补权，"
+            "每行最多增加0.25。此后学习率降至0.001。"
+            "按照训练数据的6个工况标准化传感器，初始学习率0.003，最多14个epoch。"
+            "逐epoch兼顾末期与全周期RMSE，门控同时检查末期改善和全周期非退化。"
+            "正常轮新增不足5%时按训练节奏最多做1候选1epoch。"
         ),
     },
 }
@@ -200,12 +192,16 @@ def candidate_plans(
             })
     elif key == "B":
         window = 0.3
-        # Platform trials (hidden test RMSE, static baseline 720.1): 0.2.4 with the
-        # per-bearing 30% window and the one-epoch full candidate reached 640.0;
-        # 0.2.6 with pruning first reached 461.8 on validation but 688.6 on the
-        # hidden test.  The 0.2.4 core leads again; the global-tail, pruning and
-        # recipe candidates stay as optional challengers.
         plans = [
+            {
+                "name": "bearing-robust-full",
+                "action": "retrain_full",
+                "bearing_norm": True,
+                "learning_rate": 0.003,
+                "swa": True,
+                "swa_window": 3,
+                "max_epochs": min(5, max_epochs),
+            },
             {
                 "name": "recent-short",
                 "action": "retrain_recent",
@@ -220,7 +216,6 @@ def candidate_plans(
                 "window_mode": "group",
                 "max_epochs": min(3, max_epochs),
             },
-            {"name": "full-short", "action": "retrain_full", "max_epochs": min(1, max_epochs)},
             # Local sweep on the platform-shaped rows: the global 30% tail with
             # 5 epochs improved both the mean (681.16 -> 630.43) and the worst
             # bearing (Bearing3_4 710.81 -> 651.44).  Per-group windows and
@@ -296,22 +291,20 @@ def candidate_plans(
             })
     elif key == "C":
         window = 0.2
-        # The platform scores truncated test trajectories at their final cycle.
-        # Complete-life public validation overweights healthy rows, so the first
-        # candidate trains and is selected on the RUL<=200 late-life view.
         plans = [
             {
-                "name": "condition-late-life-selected",
+                "name": "condition-full-lifecycle",
                 "action": "retrain_full",
-                "max_epochs": min(20, max_epochs),
-                "learning_rate": 0.012,
+                "max_epochs": min(14, max_epochs),
+                "learning_rate": 0.003,
                 "condition_norm": True,
                 "condition_clusters": 6,
                 "condition_sensor_clip": 2.5,
-                "max_training_rul": TRAIN_RUL_HORIZON,
+                "weighting": "c_lifecycle",
+                "correction_learning_rate": 0.001,
+                "swa": True,
+                "swa_window": 5,
             },
-            # Complete-life candidates remain available as challengers, but the
-            # late-life candidate is the primary formal-test prior.
             {
                 "name": "full-selected",
                 "action": "retrain_full",

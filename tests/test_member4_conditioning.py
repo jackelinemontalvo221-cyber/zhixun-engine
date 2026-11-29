@@ -1,17 +1,66 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import pytest
 
 from member4 import conditioning
 from member4.trainer import CandidateTrainer, _validation_metrics
 from member4.validation import late_life_bundle
 from tests.test_member4_trainer import budget, load_case, make_decision
 from zhixun_harness.official import OfficialPredictor, import_baselines
+from zhixun_harness.hashing import file_sha256
+
+
+def test_long_life_weights_require_underprediction_and_both_life_signals():
+    model = SimpleNamespace(predict=lambda inputs: inputs[:, 0])
+    x = np.array([[140.], [190.], [200.], [170.]])
+    y = np.array([300., 100., 360., 330.])
+    initial = np.where(y <= 200., 1., .35)
+    updated, residual = conditioning.long_life_training_weights(model, x, y, initial)
+    assert residual > 0
+    assert updated[0] == initial[0]
+    assert initial[1] < updated[1] <= initial[1] + .25
+    assert initial[2] < updated[3] < updated[2] <= .60
+    unchanged, residual = conditioning.long_life_training_weights(model, x + 500., y, initial)
+    assert residual < 0
+    assert unchanged[1] == initial[1] + .25
+    np.testing.assert_array_equal(unchanged[[0, 2, 3]], initial[[0, 2, 3]])
+
+
+@pytest.mark.parametrize("action", ["adaptive_update", "finetune"])
+def test_continuation_uses_the_bearing_parents_input_space(action, tmp_path, monkeypatch):
+    model, bundle, active, ctx, _ = load_case("B", "cpu-b-rul-20261110-v1")
+    model.meta["bearing_normalizer"] = conditioning.fit_bearing_normalizer(bundle.features)
+    ctx.checkpoint_path = tmp_path / "checkpoint.npz"
+    model.save(ctx.checkpoint_path)
+    ctx.active = replace(active, checkpoint_sha256=file_sha256(ctx.checkpoint_path))
+    ctx.round_index = 2
+    trainer = CandidateTrainer()
+    trainer.bind_round(ctx)
+    # Simulate a continuation plan that inherits the parent's fitted transform.
+    if action == "adaptive_update":
+        monkeypatch.setattr("member4.trainer.candidate_plans", lambda *a, **kw: [
+            {"name": "full-short", "action": "retrain_full", "max_epochs": 1}
+        ])
+    expected = conditioning.model_inputs(model, bundle.features)
+    assert not np.allclose(expected, bundle.features)
+    observed = []
+    original_fit = type(model).fit
+    def capture(self, features, *args, **kwargs):
+        observed.append(features)
+        return original_fit(self, features, *args, **kwargs)
+    monkeypatch.setattr(type(model), "fit", capture)
+    trainer.train_candidate(bundle, make_decision(action=action, max_candidates=1, max_epochs=1)
+                            if action == "adaptive_update" else make_decision(action=action),
+                            ctx.active, budget())
+    assert len(observed) == 1
+    np.testing.assert_allclose(observed[0], expected)
 
 
 def test_condition_normalization_preserves_parent_state():
@@ -131,7 +180,7 @@ def test_c_first_round_condition_candidate_improves_late_life_validation():
     assert candidate is not None
     assert (
         candidate.config["selected_plan"]["name"]
-        == "condition-late-life-selected"
+        == "condition-full-lifecycle"
     )
     assert candidate.config["selected_plan"]["max_epochs"] == 8
     with TemporaryDirectory() as directory:

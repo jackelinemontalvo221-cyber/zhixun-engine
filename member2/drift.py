@@ -843,9 +843,13 @@ def _update_hint(severity, recommendation, ctx, cpu_share_left=None, probe=False
         }
     if severity == "none" and recommendation in ("finetune", "retrain_full", "retrain_recent"):
         if str(getattr(ctx, "dataset_key", "")) == "C":
+            if (getattr(ctx, "round_index", None) != 1 and new_fraction is not None
+                    and 0 < new_fraction < FULL_SEARCH_FRACTION):
+                return {"action": "adaptive_update", **LIGHT_SEARCH,
+                        "why": "small C refresh: one parent-anchored epoch"}
             size = {
                 "max_candidates": int(policy.get("idle_max_candidates", 1)),
-                "max_epochs": int(policy.get("idle_max_epochs", 20)),
+                "max_epochs": int(policy.get("idle_max_epochs", 14)),
             }
             return {
                 "action": "adaptive_update",

@@ -14,6 +14,17 @@ A_BLOCKS = 16
 A_BLOCK_SIZE = 8
 
 
+def fit_bearing_normalizer(features: np.ndarray) -> dict:
+    """Fit a robust scale on training vibration snapshots for the B model."""
+    x = np.asarray(features, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] != 34 or not len(x):
+        raise ValueError("bearing normalization requires 34 vibration features")
+    lower, center, upper = np.percentile(x, [25, 50, 75], axis=0)
+    scale = (upper - lower) / 1.349
+    scale = np.where(scale > 1e-10, scale, np.maximum(x.std(axis=0), 1e-8))
+    return {"version": "bearing-asinh-v1", "center": center.tolist(), "scale": scale.tolist()}
+
+
 def _kmeans(settings: np.ndarray, clusters: int, seed: int = 42):
     """Small deterministic k-means implementation without a new runtime dependency."""
 
@@ -105,6 +116,10 @@ def model_inputs(model, features: np.ndarray) -> np.ndarray:
     """Map raw inputs into the parent model's existing normalized input space."""
 
     x = np.asarray(features, dtype=np.float64)
+    bearing = (getattr(model, "meta", {}) or {}).get("bearing_normalizer")
+    if bearing and bearing.get("version") == "bearing-asinh-v1":
+        transformed = np.arcsinh((x - np.asarray(bearing["center"])) / np.asarray(bearing["scale"]))
+        return model.mean + model.scale * transformed
     if (
         (getattr(model, "meta", {}) or {}).get("gas_sensor_normalizer")
         or {}
@@ -186,6 +201,24 @@ def gas_sensor_model_inputs(model, features: np.ndarray) -> np.ndarray:
         np.asarray(model.mean, dtype=np.float64)
         + np.asarray(model.scale, dtype=np.float64) * transformed
     )
+
+
+def long_life_training_weights(model, inputs, targets, original):
+    """Balance missed long-life rows and false high predictions on training data.
+
+    Inputs already use the checkpoint's per-condition normalization. Pool
+    training residuals across settings to stabilize the estimate in rare regimes.
+    """
+    prediction = model.predict(inputs)
+    high_prediction = np.clip((prediction - 150.0) / 40.0, 0.0, 1.0)
+    underprediction = float(np.sum(high_prediction * (targets - prediction)) / (high_prediction.sum() + 64.0))
+    strength = np.clip(underprediction / 40.0, 0.0, 1.0)
+    long_life = strength * (targets > 200)
+    # Give extra weight to late-life rows only when the same prediction
+    # region overestimates them by more than 25 cycles.
+    overestimate = np.clip((prediction - targets - 25.0) / 75.0, 0.0, 1.0)
+    false_high = overestimate * (targets <= 200)
+    return original + 0.25 * high_prediction * (long_life + false_high), underprediction
 
 
 def predict(model, features: np.ndarray) -> np.ndarray:

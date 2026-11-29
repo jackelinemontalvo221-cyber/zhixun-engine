@@ -23,7 +23,6 @@ from member4.strategy import (
 )
 from member4.validation import (
     LATE_LIFE_MAX_RUL,
-    TRAIN_RUL_HORIZON,
     late_life_bundle,
 )
 from zhixun_harness.contracts import CandidateModel, now_utc
@@ -42,6 +41,18 @@ CPU_COST_STATS_FILE = "cost_stats.json"
 # selection.  A worst-batch gain is worth this fraction of a mean-RMSE gain.
 WORST_BATCH_SIZE = 256
 WORST_BATCH_BONUS = 0.2
+
+
+def _selection_score(task, gain, parent_full, metrics, group, penalty, parent_batch, candidate_batch):
+    if parent_full is not None:
+        full_gain = parent_full["rmse"] - metrics["full_rmse"]
+        return (gain + full_gain) / 2
+    if group is not None:
+        delta = group["degraded_delta"] if task == "B" else group["worst_delta"]
+        gain -= penalty * max(0.0, -delta)
+    if candidate_batch is not None:
+        gain += WORST_BATCH_BONUS * (parent_batch - candidate_batch)
+    return gain
 
 
 def _metric_scores(task_type, targets, predictions, classes) -> dict[str, float]:
@@ -467,23 +478,17 @@ class CandidateTrainer:
         except Exception:
             stats = {}
         hints = policy_hints(dataset_key, replay_available=replay is not None, strategy_stats=stats)
+        if dataset_key == "B" and getattr(self.context, "round_index", None) == 1:
+            hints["max_candidates"] = 1
+            hints["guidance"] = "首轮从官方父模型做一次全量稳健缩放续训，最多5个epoch，验证通过后上线。"
         if (
             str(dataset_key) == "C"
             and getattr(self.context, "round_index", None) == 1
         ):
             hints["max_candidates"] = 1
-            hints["max_epochs"] = 20
+            hints["max_epochs"] = POLICIES["C"]["idle_max_epochs"]
             hints["idle_max_candidates"] = 1
-            hints["idle_max_epochs"] = 20
             hints["first_round_condition_normalization"] = True
-            hints["guidance"] = (
-                "第1轮只比较1个末期候选：从官方父检查点继续训练公开训练集"
-                f"RUL≤{TRAIN_RUL_HORIZON}的行；使用当前样本settings识别6个工况，按训练集"
-                "分工况标准化21个传感器并裁剪到±2.5，学习率0.012，最多20个"
-                "epoch。候选和门控都看RUL≤200的验证切片；不得使用发动机编号、"
-                "循环号、历史窗口、隐藏集或完整生命周期权重来替代该口径。"
-                "完整生命周期RMSE不得高于父模型。"
-            )
         hints["stable_rounds"] = stable_round_streak(getattr(self.context, "round_log", []) or [])
         hints["policy_version"] = {
             "C": C_LATE_LIFE_POLICY_VERSION,
@@ -493,13 +498,14 @@ class CandidateTrainer:
     def _adaptive_search_limits(self, params):
         max_candidates = int(params["max_candidates"])
         max_epochs = int(params["max_epochs"])
+        if (getattr(self.context, "dataset_key", "") == "B"
+                and getattr(self.context, "round_index", None) == 1):
+            return 1, min(POLICIES["B"]["max_epochs"], max_epochs)
         if (
             getattr(self.context, "dataset_key", "") == "C"
             and getattr(self.context, "round_index", None) == 1
         ):
-            # Formal C scoring is on the final truncated observation.  The first
-            # probe is one bounded late-life search instead of a healthy-life CV.
-            return 1, min(20, max_epochs)
+            return 1, min(POLICIES["C"]["idle_max_epochs"], max_epochs)
         return max_candidates, max_epochs
 
     def estimate_training_cost(self, action, params):
@@ -659,7 +665,7 @@ class CandidateTrainer:
         started = time.process_time()
         try:
             losses = model.fit(
-                train_x,
+                conditioning.model_inputs(model, train_x),
                 train_y,
                 int(decision.params["epochs"]),
                 sample_weight=sample_weight,
@@ -784,6 +790,8 @@ class CandidateTrainer:
         if weighting in (None, "", "none"):
             return None
         values = np.asarray(targets)
+        if weighting == "c_lifecycle":
+            return np.where(values <= LATE_LIFE_MAX_RUL, 1.0, 0.35)
         if weighting == "group_balance":
             if groups is None or len(groups) != len(values):
                 return None
@@ -957,7 +965,6 @@ class CandidateTrainer:
                             ),
                         )
                     )
-                    train_x = conditioning.model_inputs(model, train_x)
                     trial["condition_norm"] = True
                     trial["condition_clusters"] = int(
                         plan.get("condition_clusters", 8)
@@ -971,19 +978,24 @@ class CandidateTrainer:
                             np.asarray(train_x, dtype=np.float64)
                         )
                     )
-                    train_x = conditioning.gas_sensor_model_inputs(model, train_x)
                     trial["gas_block_norm"] = True
+                if plan.get("bearing_norm"):
+                    model.meta["bearing_normalizer"] = conditioning.fit_bearing_normalizer(train_x)
+                    trial["bearing_norm"] = True
+                # The active checkpoint may already carry a transform even
+                # when a light/replay plan does not fit a new one.
+                train_x = conditioning.model_inputs(model, train_x)
                 if plan.get("max_training_rul") is not None:
                     max_training_rul = int(plan["max_training_rul"])
-                    selected = train_y <= max_training_rul
-                    if not np.any(selected):
+                    horizon_rows = train_y <= max_training_rul
+                    if not np.any(horizon_rows):
                         raise TrainingError(
                             "training horizon removed every row"
                         )
-                    train_x = np.asarray(train_x)[selected]
-                    train_y = np.asarray(train_y)[selected]
+                    train_x = np.asarray(train_x)[horizon_rows]
+                    train_y = np.asarray(train_y)[horizon_rows]
                     if train_groups is not None:
-                        train_groups = np.asarray(train_groups)[selected]
+                        train_groups = np.asarray(train_groups)[horizon_rows]
                     trial["max_training_rul"] = max_training_rul
                 sample_weight = self._sample_weights(
                     bundle, train_y, plan.get("weighting"), groups=train_groups
@@ -1013,6 +1025,14 @@ class CandidateTrainer:
                 for epoch in range(1, plan["max_epochs"] + 1):
                     if _wall_expired(self.context):
                         break
+                    if epoch == 9 and plan.get("condition_norm") and plan.get("weighting") == "c_lifecycle":
+                        sample_weight, residual = conditioning.long_life_training_weights(
+                            model, train_x, train_y, sample_weight
+                        )
+                        trial["training_high_rul_residual"] = residual
+                        if "correction_learning_rate" in plan:
+                            model.meta["learning_rate"] = plan["correction_learning_rate"]
+                            trial["correction_learning_rate"] = model.meta["learning_rate"]
                     losses = model.fit(
                         train_x,
                         train_y,
@@ -1081,19 +1101,8 @@ class CandidateTrainer:
                         if parent_worst_batch is not None
                         else None
                     )
-                    selection_score = float(mean_delta)
-                    # C follows member4's rule: gate safety first, then the
-                    # primary RMSE.  The group/worst-batch adjustments are for
-                    # A/B and would otherwise suppress C's best epoch.
-                    if str(validation.task_id) != "C":
-                        if group_info is not None:
-                            selection_score -= worst_penalty * max(
-                                0.0, -float(group_info["worst_delta"])
-                            )
-                        if worst_batch is not None:
-                            selection_score += WORST_BATCH_BONUS * (
-                                parent_worst_batch - worst_batch
-                            )
+                    selection_score = _selection_score(validation.task_id, mean_delta, parent_full_metrics,
+                                                       metrics, group_info, worst_penalty, parent_worst_batch, worst_batch)
                     if _prefer_candidate(
                         selection_score,
                         gate_safe,
@@ -1187,21 +1196,13 @@ class CandidateTrainer:
                         candidate_predictions=swa_predictions,
                         parent_predictions=parent_predictions,
                     )
-                    swa_selection = float(swa_mean_delta)
                     swa_worst_batch = (
                         _worst_batch_rmse(validation.targets, swa_predictions)
                         if parent_worst_batch is not None
                         else None
                     )
-                    if str(validation.task_id) != "C":
-                        if swa_group is not None:
-                            swa_selection -= worst_penalty * max(
-                                0.0, -float(swa_group["worst_delta"])
-                            )
-                        if swa_worst_batch is not None:
-                            swa_selection += WORST_BATCH_BONUS * (
-                                parent_worst_batch - swa_worst_batch
-                            )
+                    swa_selection = _selection_score(validation.task_id, swa_mean_delta, parent_full_metrics,
+                                                     swa_metrics, swa_group, worst_penalty, parent_worst_batch, swa_worst_batch)
                     trial["swa"] = {
                         "window": len(chosen),
                         "metrics": dict(swa_metrics),

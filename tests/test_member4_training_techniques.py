@@ -85,11 +85,11 @@ def test_b_portfolio_keeps_the_platform_tested_core_and_pruning_optional():
     # 0.2.4 (hidden RMSE 640.0) vs 0.2.6 with pruning first (688.6, static 720.1)
     plans = candidate_plans("B", max_candidates=3, max_epochs=5)
     assert [plan["name"] for plan in plans] == [
+        "bearing-robust-full",
         "recent-selected",
-        "full-short",
         "recent-long",
     ]
-    assert plans[0]["window_mode"] == "group"
+    assert plans[1]["window_mode"] == "group"
     promoted = candidate_plans("B", max_candidates=3, max_epochs=5,
                                strategy_stats={"pruned-recent": {"mean_improvement": 1.0, "wins": 2}})
     assert "pruned-recent" in [plan["name"] for plan in promoted]
@@ -105,12 +105,12 @@ def test_a_portfolio_restores_full_training_without_block_normalization():
 def test_c_portfolio_puts_condition_normalized_late_life_first():
     plans = candidate_plans("C", max_candidates=3, max_epochs=2)
     assert [plan["name"] for plan in plans] == [
-        "condition-late-life-selected",
+        "condition-full-lifecycle",
         "full-selected",
         "pruned-recent",
     ]
     assert plans[0]["condition_norm"] is True
-    assert plans[0]["max_training_rul"] == 300
+    assert plans[0]["weighting"] == "c_lifecycle"
     assert "input_refit" not in plans[1]
 
 
@@ -186,7 +186,7 @@ def test_b_idle_probe_targets_the_recent_tail():
 
 def test_c_single_candidate_probe_uses_condition_normalized_late_life():
     plans = candidate_plans("C", max_candidates=1, max_epochs=1, new_fraction=0.0)
-    assert plans[0]["name"] == "condition-late-life-selected"
+    assert plans[0]["name"] == "condition-full-lifecycle"
     assert plans[0]["condition_norm"] is True
     assert plans[0]["max_epochs"] == 1
 
@@ -216,9 +216,8 @@ def test_c_candidate_keeps_parent_mean_and_scale():
 
 def test_large_new_data_plan_keeps_full_portfolio():
     plans = candidate_plans("B", max_candidates=2, max_epochs=5, new_fraction=0.2)
-    # the 0.2.4 core (per-bearing window, one-epoch full) leads B again
-    assert [plan["name"] for plan in plans] == ["recent-selected", "full-short"]
-    assert plans[0]["window_mode"] == "group"
+    assert [plan["name"] for plan in plans] == ["bearing-robust-full", "recent-selected"]
+    assert plans[1]["window_mode"] == "group"
 
 
 def test_candidate_plans_only_allow_recorded_pruning():
