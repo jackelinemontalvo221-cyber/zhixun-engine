@@ -469,6 +469,18 @@ def _parent_classes(rnd):
     return list(classes) if classes else None
 
 
+def _record_round_cpu(budget, elapsed_cpu, accounted_before_training):
+    """Record round CPU once, excluding time already charged by the trainer."""
+
+    training_already_counted = max(
+        0.0,
+        budget.cpu_seconds - accounted_before_training,
+    )
+    budget.record_usage(
+        cpu_seconds=max(0.0, elapsed_cpu - training_already_counted)
+    )
+
+
 def _run(run, pipeline, evaluator) -> dict:
     rnd, config = run.rnd, run.config
     round_started_monotonic = time.monotonic()
@@ -583,6 +595,7 @@ def _run(run, pipeline, evaluator) -> dict:
     submitted = None
     selected_artifact_id = str(rnd.parent.artifact_id)
     final_action = decision.action
+    cpu_accounted_before_training = budget.cpu_seconds
 
     if decision.action == "rollback":
         run.stage = "rollback"
@@ -676,7 +689,11 @@ def _run(run, pipeline, evaluator) -> dict:
         extra = {k: v for k, v in submitted.items() if k not in ("type", "id")}
         summary["platform_candidate"] = json.loads(json.dumps(extra, default=str))
     if context is not None:
-        budget.record_usage(cpu_seconds=time.process_time() - cpu_started)
+        _record_round_cpu(
+            budget,
+            time.process_time() - cpu_started,
+            cpu_accounted_before_training,
+        )
         summary["budget_used"] = budget.to_dict().get("used")
         context.state.write("budget.json", budget.to_dict()["used"])
         # Persist the diagnosis and decision, not just their ids, for member 5 to export.

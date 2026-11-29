@@ -26,7 +26,9 @@ def checkpoint_metrics(path, bundle) -> dict:
     model = import_baselines().model.Model.load(path)
     if model.meta["task"] != bundle.task_type:
         raise EvaluationError("checkpoint task mismatch")
-    predictions = model.predict(bundle.features)
+    from member4.conditioning import predict as condition_predict
+
+    predictions = condition_predict(model, bundle.features)
     if bundle.task_type == "classification":
         if list(bundle.classes) != model.meta["classes"]:
             raise EvaluationError("checkpoint class order mismatch")
@@ -44,6 +46,10 @@ class OfficialEvaluator:
     def evaluate(self, active, bundle):
         if bundle is None or bundle.targets is None:
             raise EvaluationError("labeled validation data is required")
+        if str(bundle.task_id) == "C" and bundle.task_type == "regression":
+            from member4.validation import late_life_bundle
+
+            bundle = late_life_bundle(bundle)
         path = getattr(getattr(self, "context", None), "checkpoint_path", None)
         if path is None:
             raise EvaluationError("verified current checkpoint is required")
@@ -86,4 +92,28 @@ class OfficialPredictor:
         model = _cached_model(package, path)
         if model.meta["task"] != sample.task:
             raise EvaluationError("prediction task mismatch")
+        if (
+            sample.task == "classification"
+            and model.meta.get("gas_sensor_normalizer")
+        ):
+            from member4.conditioning import predict as condition_predict
+
+            values = package.data.flatten(sample.inputs)[1]
+            probabilities = condition_predict(
+                model,
+                np.asarray([values], dtype=float),
+            )[0]
+            return [
+                {
+                    "label": label,
+                    "score": float(score),
+                }
+                for label, score in zip(model.meta["classes"], probabilities)
+            ]
+        if sample.task == "regression" and model.meta.get("condition_normalizer"):
+            from member4.conditioning import predict as condition_predict
+
+            values = package.data.flatten(sample.inputs)[1]
+            prediction = condition_predict(model, np.asarray([values], dtype=float))
+            return {"value": float(max(0.0, np.asarray(prediction).reshape(-1)[0]))}
         return package.predict.predict(model, sample.inputs)["outputs"]

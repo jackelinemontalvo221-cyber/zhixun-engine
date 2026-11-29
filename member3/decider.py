@@ -12,7 +12,7 @@ from zhixun_harness.contracts import Decision, strict_json_loads
 from zhixun_harness.errors import DecisionError, FatalContractError
 from zhixun_harness.round_state import rollback_targets
 
-PROMPT_VERSION = "member3-decision-v7"
+PROMPT_VERSION = "member3-decision-v9"
 TRAIN_ACTIONS = {"adaptive_update", "finetune", "retrain_full", "retrain_recent"}
 PARAMS = {"epochs", "seed", "learning_rate", "batch_size"}
 ADAPTIVE_PARAMS = {"max_candidates", "max_epochs", "seed"}
@@ -57,6 +57,7 @@ _DIAGNOSIS_KEYS = (
     "probe_due",
     "probe_status",
     "stable_rounds",
+    "training_gate",
     "rollback_hint",
 )
 _SIGNAL_KEYS = (
@@ -228,6 +229,19 @@ class LLMDecider:
             ):
                 allowed.update(supported & {"adaptive_update"})
             return allowed
+        if notes.get("severity") == "none":
+            # A healthy round may only use the bounded adaptive search that the
+            # diagnoser explicitly scheduled.  This closes the former loophole
+            # where a model reply could turn "no drop / cooldown" into an
+            # arbitrary finetune or full retrain.
+            gate = notes.get("training_gate")
+            if isinstance(gate, dict) and gate.get("allowed") is False:
+                return allowed
+            hint = self._valid_update_hint(notes.get("update_hint"))
+            if hint is None or hint.get("action") != "adaptive_update":
+                return allowed
+            allowed.update(supported & {"adaptive_update"})
+            return allowed
         allowed.update(supported & TRAIN_ACTIONS)
         return allowed
 
@@ -305,6 +319,9 @@ class LLMDecider:
             "训练集参考成绩偏乐观；缺失信息不代表严重漂移。notes.update_hint 是本轮 adaptive_update 搜索规模的首选默认提示：明显退化时优先采用成员4任务对应的默认规模；没有下降且预算充足时，若提示为 1 个候选、1 个 epoch，通常做这次轻量更新；提示为 no_update、为空或无效时，不要编造搜索规模。epochs_hint 是普通训练轮数提示，不等于 adaptive_update 的 max_epochs。"
             "probe_due=true 时执行层只允许 adaptive_update，且 max_candidates=1、max_epochs=1；其他规模会被拒绝。"
             "probe_status.cooldown_remaining>0 表示连续实际探测未提升后的冷却期，稳定且无新数据时只允许 no_update 或已验证的回滚目标。"
+            "notes.training_gate.allowed=false 是执行层硬门控：即使有新数据，只要成绩未降且未到更新节奏/冷却期，就只能 no_update 或已验证的回滚目标。"
+            "成绩未降但训练节奏到期时，只允许有界 adaptive_update，不得改成任意 finetune/retrain_full 以绕过预算。"
+            "成绩未降时，max_candidates/max_epochs 不得超过 update_hint；例如提示 1/20 时，3/20 会被执行层拒绝。"
             "稳定且无新数据时，探测未到期或 CPU 低于探测阈值也只允许保持父模型或已验证的回滚目标。"
             "本轮出现 mild/severe 退化或新增训练数据时，probe_due 会被清除，必须优先按本轮训练需求处理。"
             "优先沿用 update_hint 的搜索规模，并结合近期历史、失败尝试与剩余预算作判断；有充分证据说明轻量更新无益时才拒绝。"
@@ -353,6 +370,19 @@ class LLMDecider:
             ):
                 if type(params[key]) is not int or not low <= params[key] <= high:
                     raise DecisionError(f"invalid {key}")
+            if notes.get("severity") == "none":
+                hint = self._valid_update_hint(notes.get("update_hint"))
+                if hint is None or hint.get("action") != "adaptive_update":
+                    raise DecisionError(
+                        "healthy round requires a validated adaptive search hint"
+                    )
+                if (
+                    params["max_candidates"] > hint["max_candidates"]
+                    or params["max_epochs"] > hint["max_epochs"]
+                ):
+                    raise DecisionError(
+                        "healthy round search exceeds the bounded update hint"
+                    )
         else:
             keys = (PARAMS | {"window_ratio"}) if action == "retrain_recent" else PARAMS
             if set(params) - keys or not {"epochs", "seed"} <= set(params):
@@ -534,10 +564,13 @@ class LLMDecider:
         try:
             hint = self._valid_update_hint(notes.get("update_hint"))
             if (
-                self._stable_idle(notes)
-                and notes.get("probe_due") is True
+                notes.get("severity") == "none"
                 and hint is not None
                 and hint.get("action") == "adaptive_update"
+                and not (
+                    isinstance(notes.get("training_gate"), dict)
+                    and notes["training_gate"].get("allowed") is False
+                )
             ):
                 parent_seed = self._valid_model_seed(notes.get("model_seed"))
                 proposed = {

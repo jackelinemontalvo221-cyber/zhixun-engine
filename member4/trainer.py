@@ -12,9 +12,21 @@ from pathlib import Path
 
 import numpy as np
 
+from member4 import conditioning
 from member4.policy import POLICIES, candidate_plans, policy_hints
 from member4.replay import load_buffer, update_buffer
-from member4.strategy import POLICY_VERSION, should_stop_epoch, stable_round_streak
+from member4.strategy import (
+    A_GAS_BLOCK_POLICY_VERSION,
+    C_LATE_LIFE_POLICY_VERSION,
+    POLICY_VERSION,
+    should_stop_epoch,
+    stable_round_streak,
+)
+from member4.validation import (
+    LATE_LIFE_MAX_RUL,
+    TRAIN_RUL_HORIZON,
+    late_life_bundle,
+)
 from zhixun_harness.contracts import CandidateModel, now_utc
 from zhixun_harness.errors import BudgetExceeded, TrainingError
 from zhixun_harness.hashing import sha256_bytes
@@ -63,7 +75,7 @@ def _metric_scores(task_type, targets, predictions, classes) -> dict[str, float]
 
 
 def _validation_metrics(model, bundle) -> dict[str, float]:
-    predictions = model.predict(bundle.features)
+    predictions = conditioning.predict(model, bundle.features)
     metrics = _metric_scores(
         bundle.task_type,
         bundle.targets,
@@ -82,9 +94,9 @@ def _regression_group_deltas(candidate, parent, bundle, metric_name, direction,
     labels, codes = np.unique(groups, return_inverse=True)
     targets = np.asarray(bundle.targets, dtype=float).reshape(-1)
     if candidate_predictions is None:
-        candidate_predictions = candidate.predict(bundle.features)
+        candidate_predictions = conditioning.predict(candidate, bundle.features)
     if parent_predictions is None:
-        parent_predictions = parent.predict(bundle.features)
+        parent_predictions = conditioning.predict(parent, bundle.features)
     candidate_predictions = np.asarray(candidate_predictions, dtype=float).reshape(-1)
     parent_predictions = np.asarray(parent_predictions, dtype=float).reshape(-1)
     if candidate_predictions.shape != targets.shape or parent_predictions.shape != targets.shape:
@@ -146,9 +158,9 @@ def _group_deltas(candidate, parent, bundle, metric_name, direction,
         buckets.setdefault(str(value), []).append(index)
     targets = np.asarray(bundle.targets)
     if candidate_predictions is None:
-        candidate_predictions = candidate.predict(bundle.features)
+        candidate_predictions = conditioning.predict(candidate, bundle.features)
     if parent_predictions is None:
-        parent_predictions = parent.predict(bundle.features)
+        parent_predictions = conditioning.predict(parent, bundle.features)
     entries = []
     for group, positions in sorted(buckets.items()):
         indices = np.asarray(positions, dtype=np.int64)
@@ -456,8 +468,28 @@ class CandidateTrainer:
         except Exception:
             stats = {}
         hints = policy_hints(dataset_key, replay_available=replay is not None, strategy_stats=stats)
+        if (
+            str(dataset_key) == "C"
+            and getattr(self.context, "round_index", None) == 1
+        ):
+            hints["max_candidates"] = 1
+            hints["max_epochs"] = 20
+            hints["idle_max_candidates"] = 1
+            hints["idle_max_epochs"] = 20
+            hints["first_round_condition_normalization"] = True
+            hints["guidance"] = (
+                "第1轮只比较1个末期候选：从官方父检查点继续训练公开训练集"
+                f"RUL≤{TRAIN_RUL_HORIZON}的行；使用当前样本settings识别6个工况，按训练集"
+                "分工况标准化21个传感器并裁剪到±2.5，学习率0.012，最多20个"
+                "epoch。候选和门控都看RUL≤200的验证切片；不得使用发动机编号、"
+                "循环号、历史窗口、隐藏集或完整生命周期权重来替代该口径。"
+                "完整生命周期RMSE不得高于父模型。"
+            )
         hints["stable_rounds"] = stable_round_streak(getattr(self.context, "round_log", []) or [])
-        hints["policy_version"] = POLICY_VERSION
+        hints["policy_version"] = {
+            "A": A_GAS_BLOCK_POLICY_VERSION,
+            "C": C_LATE_LIFE_POLICY_VERSION,
+        }.get(str(dataset_key), POLICY_VERSION)
         return hints
 
     def _adaptive_search_limits(self, params):
@@ -467,8 +499,9 @@ class CandidateTrainer:
             getattr(self.context, "dataset_key", "") == "C"
             and getattr(self.context, "round_index", None) == 1
         ):
-            # Restore the short full-data input-refit search used by 0.2.4.
-            return 1, min(2, max_epochs)
+            # Formal C scoring is on the final truncated observation.  The first
+            # probe is one bounded late-life search instead of a healthy-life CV.
+            return 1, min(20, max_epochs)
         return max_candidates, max_epochs
 
     def estimate_training_cost(self, action, params):
@@ -790,6 +823,12 @@ class CandidateTrainer:
             raise TrainingError("adaptive_update requires a labeled validation bundle")
         if validation.task_id != bundle.task_id or validation.task_type != bundle.task_type:
             raise TrainingError("validation bundle does not match the training task")
+        full_validation = validation
+        if str(validation.task_id) == "C" and validation.task_type == "regression":
+            validation = late_life_bundle(
+                validation,
+                max_rul=LATE_LIFE_MAX_RUL,
+            )
         gate = getattr(self.context, "gate", {}) or {}
         metric_name = str(gate.get("metric_name") or (
             "macro_f1" if bundle.task_type == "classification" else "rmse"
@@ -831,9 +870,15 @@ class CandidateTrainer:
 
         parent_model = import_baselines().model.Model.load(self.context.checkpoint_path)
         parent_metrics = _validation_metrics(parent_model, validation)
+        parent_full_metrics = (
+            _validation_metrics(parent_model, full_validation)
+            if str(validation.task_id) == "C"
+            and validation.task_type == "regression"
+            else None
+        )
         parent_score = float(parent_metrics[metric_name])
         # The parent never changes during the search, so predict it once.
-        parent_predictions = parent_model.predict(validation.features)
+        parent_predictions = conditioning.predict(parent_model, validation.features)
         parent_worst_batch = (
             _worst_batch_rmse(validation.targets, parent_predictions)
             if validation.task_type == "regression" and metric_name == "rmse"
@@ -903,14 +948,45 @@ class CandidateTrainer:
                     replay_fraction=float(plan.get("replay_fraction", 0.0)),
                     augment=plan.get("augment"),
                 )
-                if plan.get("input_refit"):
-                    # Member4's C plan refits the input scaler on the current
-                    # training projection; validation/hidden rows are never used.
-                    model.mean = np.asarray(train_x, dtype=np.float64).mean(axis=0)
-                    model.scale = np.asarray(train_x, dtype=np.float64).std(axis=0)
-                    model.scale[model.scale < 1e-12] = 1.0
-                    model.validate()
-                    trial["input_refit"] = True
+                if plan.get("condition_norm"):
+                    model.meta["condition_normalizer"] = (
+                        conditioning.fit_condition_normalizer(
+                            np.asarray(train_x, dtype=np.float64),
+                            clusters=int(plan.get("condition_clusters", 8)),
+                            seed=int(model.meta["seed"]),
+                            sensor_clip=float(
+                                plan.get("condition_sensor_clip", 0.0)
+                            ),
+                        )
+                    )
+                    train_x = conditioning.model_inputs(model, train_x)
+                    trial["condition_norm"] = True
+                    trial["condition_clusters"] = int(
+                        plan.get("condition_clusters", 8)
+                    )
+                    trial["condition_sensor_clip"] = float(
+                        plan.get("condition_sensor_clip", 0.0)
+                    )
+                if plan.get("gas_block_norm"):
+                    model.meta["gas_sensor_normalizer"] = (
+                        conditioning.fit_gas_sensor_normalizer(
+                            np.asarray(train_x, dtype=np.float64)
+                        )
+                    )
+                    train_x = conditioning.gas_sensor_model_inputs(model, train_x)
+                    trial["gas_block_norm"] = True
+                if plan.get("max_training_rul") is not None:
+                    max_training_rul = int(plan["max_training_rul"])
+                    selected = train_y <= max_training_rul
+                    if not np.any(selected):
+                        raise TrainingError(
+                            "training horizon removed every row"
+                        )
+                    train_x = np.asarray(train_x)[selected]
+                    train_y = np.asarray(train_y)[selected]
+                    if train_groups is not None:
+                        train_groups = np.asarray(train_groups)[selected]
+                    trial["max_training_rul"] = max_training_rul
                 sample_weight = self._sample_weights(
                     bundle, train_y, plan.get("weighting"), groups=train_groups
                 )
@@ -920,8 +996,18 @@ class CandidateTrainer:
                 snapshots = []
                 trial["training_rows"] = int(len(train_x))
                 policy = POLICIES.get(str(bundle.task_id), {})
-                patience = int(policy.get("early_stop_patience", 2))
-                min_epochs = int(policy.get("early_stop_min_epochs", 1))
+                patience = int(
+                    plan.get(
+                        "early_stop_patience",
+                        policy.get("early_stop_patience", 2),
+                    )
+                )
+                min_epochs = int(
+                    plan.get(
+                        "early_stop_min_epochs",
+                        policy.get("early_stop_min_epochs", 1),
+                    )
+                )
                 for key in ("window_mode", "learning_rate", "batch_size", "weighting",
                             "swa", "anchor_lambda", "augment"):
                     if key in plan:
@@ -942,7 +1028,7 @@ class CandidateTrainer:
                         snapshots.append(
                             {name: value.copy() for name, value in model.params.items()}
                         )
-                    predictions = model.predict(validation.features)
+                    predictions = conditioning.predict(model, validation.features)
                     metrics = _metric_scores(
                         validation.task_type,
                         validation.targets,
@@ -958,6 +1044,9 @@ class CandidateTrainer:
                         metrics["nasa_score"] = nasa_asymmetric_score(
                             validation.targets, predictions
                         )
+                        full_metrics = _validation_metrics(model, full_validation)
+                        metrics["full_rmse"] = full_metrics["rmse"]
+                        metrics["full_mae"] = full_metrics["mae"]
                     score = float(metrics[metric_name])
                     gate_safe = _auxiliary_is_safe(
                         metrics,
@@ -965,6 +1054,11 @@ class CandidateTrainer:
                         task_id=validation.task_id,
                         max_regression=max_regression,
                     )
+                    if parent_full_metrics is not None:
+                        gate_safe = gate_safe and (
+                            metrics["full_rmse"]
+                            <= parent_full_metrics["rmse"] + 1e-12
+                        )
                     epoch_record = {
                         "epoch": epoch,
                         "loss": float(losses[-1]),
@@ -1050,7 +1144,9 @@ class CandidateTrainer:
                     swa_model = deepcopy(model)
                     swa_model.params = averaged
                     swa_model.validate()
-                    swa_predictions = swa_model.predict(validation.features)
+                    swa_predictions = conditioning.predict(
+                        swa_model, validation.features
+                    )
                     swa_metrics = _metric_scores(
                         validation.task_type,
                         validation.targets,
@@ -1066,6 +1162,11 @@ class CandidateTrainer:
                         swa_metrics["nasa_score"] = nasa_asymmetric_score(
                             validation.targets, swa_predictions
                         )
+                        swa_full_metrics = _validation_metrics(
+                            swa_model, full_validation
+                        )
+                        swa_metrics["full_rmse"] = swa_full_metrics["rmse"]
+                        swa_metrics["full_mae"] = swa_full_metrics["mae"]
                     swa_score = float(swa_metrics[metric_name])
                     swa_safe = _auxiliary_is_safe(
                         swa_metrics,
@@ -1073,6 +1174,11 @@ class CandidateTrainer:
                         task_id=validation.task_id,
                         max_regression=max_regression,
                     )
+                    if parent_full_metrics is not None:
+                        swa_safe = swa_safe and (
+                            swa_metrics["full_rmse"]
+                            <= parent_full_metrics["rmse"] + 1e-12
+                        )
                     swa_mean_delta = (
                         swa_score - parent_score
                         if direction == "maximize"
@@ -1224,7 +1330,6 @@ class CandidateTrainer:
                 "learning_rate": float(selected.meta["learning_rate"]),
                 "batch_size": int(selected.meta["batch_size"]),
                 "seed": int(selected.meta["seed"]),
-                "input_refit": bool(selected_plan.get("input_refit", False)),
                 "new_rows_fraction": round(new_fraction, 6),
                 "replay_rows_used": 0 if replay is None else len(replay["features"]),
                 "replay_rows_saved": replay_rows,

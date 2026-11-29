@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from member4 import conditioning
 from zhixun_harness.contracts import StageBundle
 from zhixun_harness.errors import EvaluationError
 from zhixun_harness.metrics import nasa_asymmetric_score
@@ -197,7 +198,7 @@ def evaluate_checkpoint_details(
     model = package.model.Model.load(Path(checkpoint_path))
     if model.meta.get("task") != bundle.task_type:
         raise EvaluationError("checkpoint task does not match validation bundle")
-    predictions = model.predict(bundle.features)
+    predictions = conditioning.predict(model, bundle.features)
     if bundle.task_type == "classification":
         if list(bundle.classes) != list(model.meta.get("classes") or []):
             raise EvaluationError("checkpoint class order does not match validation bundle")

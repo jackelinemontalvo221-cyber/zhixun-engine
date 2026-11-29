@@ -22,6 +22,7 @@ from zhixun_harness.errors import EvaluationError
 from zhixun_harness.fsutil import replace_with_retry
 from zhixun_harness.hashing import sha256_bytes
 from zhixun_harness.official import import_baselines
+from member4.validation import LATE_LIFE_MAX_RUL, late_life_bundle
 from .metrics import evaluate_checkpoint_details
 from .robustness import (
     evaluate_group_audit,
@@ -54,6 +55,7 @@ BOUNDED_METRICS = frozenset({"macro_f1", "accuracy", "balanced_accuracy"})
 # because NASA rose; round 9's parent NASA jumped 75% with an unchanged RMSE.  0.2.6
 # repeated the round-7 rejection.  The contract metric is RMSE; MAE stays a veto.
 REPORT_ONLY_METRICS = frozenset({"nasa_score"})
+STRICT_METRICS = frozenset({"full_rmse"})
 
 METRIC_DIRECTIONS = {
     "macro_f1": "maximize",
@@ -65,6 +67,8 @@ METRIC_DIRECTIONS = {
     # metric, so a candidate that blows up the tail is rejected even if RMSE
     # improves.  The relative tolerance is ``max_regression`` (2% by default).
     "nasa_score": "minimize",
+    "full_rmse": "minimize",
+    "full_mae": "minimize",
 }
 
 
@@ -132,6 +136,17 @@ def compare_metrics(
             reasons.append(f"auxiliary metric is not finite: {name}")
             return "rollback", float(delta), tuple(reasons)
         regression = before - after if metric_direction == "maximize" else after - before
+        strict_regression = (
+            regression < 0
+            if metric_direction == "maximize"
+            else regression > 0
+        )
+        if name in STRICT_METRICS and strict_regression:
+            reasons.append(
+                f"strict auxiliary metric regressed: {name} "
+                f"before={before:.6f}, after={after:.6f}"
+            )
+            return "rollback", float(delta), tuple(reasons)
         # Bounded scores (F1, accuracy in [0, 1]) use an absolute tolerance; error
         # metrics such as RMSE/MAE have a task-dependent scale (RUL is in cycles),
         # so their tolerance is relative to the active model's value.
@@ -341,6 +356,9 @@ class EvaluationGate:
             raise EvaluationError("verified active checkpoint is required")
 
         target = eval_bundle or bundle
+        full_target = target
+        if str(target.task_id) == "C" and target.task_type == "regression":
+            target = late_life_bundle(target)
         if target.targets is None:
             raise EvaluationError("labeled validation data is required")
         min_samples = int(gate.get("min_samples", 1))
@@ -369,6 +387,15 @@ class EvaluationGate:
         else:
             baseline_metrics = self._checkpoint_evaluator(self.context.checkpoint_path, target)
         baseline_metrics = self._validated_metrics(baseline_metrics, "baseline")
+        baseline_full_metrics = None
+        if str(target.task_id) == "C" and target.task_type == "regression":
+            baseline_full_metrics = self._validated_metrics(
+                self._checkpoint_evaluator(
+                    self.context.checkpoint_path,
+                    full_target,
+                ),
+                "baseline full-life",
+            )
 
         if candidate.task_id != bundle.task_id or candidate.stage_id != bundle.stage_id:
             return self._rejected(
@@ -424,6 +451,14 @@ class EvaluationGate:
                 else:
                     candidate_metrics = self._checkpoint_evaluator(checkpoint, target)
                 candidate_metrics = self._validated_metrics(candidate_metrics, "candidate")
+                if baseline_full_metrics is not None:
+                    candidate_full_metrics = self._validated_metrics(
+                        self._checkpoint_evaluator(checkpoint, full_target),
+                        "candidate full-life",
+                    )
+                    for name in ("rmse", "mae"):
+                        baseline_metrics[f"full_{name}"] = baseline_full_metrics[name]
+                        candidate_metrics[f"full_{name}"] = candidate_full_metrics[name]
                 settings = gate.get("robustness_audit")
                 if isinstance(settings, dict) and settings.get("enabled") is True:
                     try:
@@ -493,6 +528,19 @@ class EvaluationGate:
             max_regression=max_regression,
         )
         reasons = list(reasons)
+        if (
+            str(bundle.task_id) == "C"
+            and bundle.task_type == "regression"
+        ):
+            reasons.append(
+                f"[late-life] gate uses labeled RUL <= {LATE_LIFE_MAX_RUL} "
+                f"validation rows ({target.sample_count} samples)"
+            )
+            reasons.append(
+                "[full-life] RMSE "
+                f"{baseline_metrics['full_rmse']:.6f} -> "
+                f"{candidate_metrics['full_rmse']:.6f}"
+            )
         if robustness is not None:
             reasons.append(format_robustness_summary(robustness))
             self._write_robustness_audit(target, robustness)

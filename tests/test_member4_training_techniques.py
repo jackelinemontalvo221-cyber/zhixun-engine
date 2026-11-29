@@ -95,14 +95,24 @@ def test_b_portfolio_keeps_the_platform_tested_core_and_pruning_optional():
     assert "pruned-recent" in [plan["name"] for plan in promoted]
 
 
-def test_c_portfolio_puts_full_input_refit_first():
-    # member2.compare C drift stream: 55.54 with full data first vs 58.0-59.4 recent first
+def test_a_portfolio_prioritizes_sensor_block_normalization():
+    plans = candidate_plans("A", max_candidates=3, max_epochs=20)
+    assert plans[0]["name"] == "gas-block-l2-selected"
+    assert plans[0]["gas_block_norm"] is True
+    assert plans[0]["learning_rate"] == 0.005
+    assert plans[0]["batch_size"] == 32
+
+
+def test_c_portfolio_puts_condition_normalized_late_life_first():
     plans = candidate_plans("C", max_candidates=3, max_epochs=2)
     assert [plan["name"] for plan in plans] == [
+        "condition-late-life-selected",
         "full-selected",
-        "recent-selected",
         "pruned-recent",
     ]
+    assert plans[0]["condition_norm"] is True
+    assert plans[0]["max_training_rul"] == 300
+    assert "input_refit" not in plans[1]
 
 
 def test_pruned_plan_audits_worst_group(monkeypatch):
@@ -175,11 +185,34 @@ def test_b_idle_probe_targets_the_recent_tail():
     assert plans[0]["max_epochs"] == 1
 
 
-def test_c_single_candidate_probe_uses_full_data_with_input_refit():
+def test_c_single_candidate_probe_uses_condition_normalized_late_life():
     plans = candidate_plans("C", max_candidates=1, max_epochs=1, new_fraction=0.0)
-    assert plans[0]["name"] == "full-selected"
-    assert plans[0]["input_refit"] is True
+    assert plans[0]["name"] == "condition-late-life-selected"
+    assert plans[0]["condition_norm"] is True
     assert plans[0]["max_epochs"] == 1
+
+
+def test_c_candidate_keeps_parent_mean_and_scale():
+    model, bundle, active, context, _ = load_case(*PACKAGES[2])
+    candidate = make_trainer(context).train_candidate(
+        bundle,
+        make_decision(
+            action="adaptive_update",
+            seed=model.meta["seed"],
+            max_candidates=1,
+            max_epochs=1,
+        ),
+        active,
+        budget(),
+    )
+    assert candidate is not None
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "checkpoint.npz"
+        path.write_bytes(candidate.checkpoint_bytes)
+        continued = import_baselines().model.Model.load(path)
+    assert np.array_equal(continued.mean, model.mean)
+    assert np.array_equal(continued.scale, model.scale)
+    assert "input_refit" not in candidate.config
 
 
 def test_large_new_data_plan_keeps_full_portfolio():
@@ -364,5 +397,5 @@ def test_c_full_candidate_runs_all_eight_epochs():
     assert full["requested_epochs"] == 8
     assert full["epochs_run"] == 8
     assert not full.get("stopped_early")
-    assert full["input_refit"] is True
+    assert "input_refit" not in full
     assert all(trial.get("error") is None for trial in candidate.config["trials"])

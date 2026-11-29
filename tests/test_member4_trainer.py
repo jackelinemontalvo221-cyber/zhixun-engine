@@ -392,10 +392,22 @@ def test_policy_hints_are_task_specific():
     trainer = CandidateTrainer()
     assert trainer.policy_hints("A")["metric_name"] == "macro_f1"
     assert trainer.policy_hints("B")["window_ratio"] == 0.3
-    assert trainer.policy_hints("C")["max_epochs"] == 8
+    assert trainer.policy_hints("C")["max_epochs"] == 20
+    assert (
+        trainer.policy_hints("A")["policy_version"]
+        == "member4-gas-block-champion-challenger-v5"
+    )
+    assert (
+        trainer.policy_hints("B")["policy_version"]
+        == "member4-champion-challenger-v4"
+    )
+    assert (
+        trainer.policy_hints("C")["policy_version"]
+        == "member4-late-life-champion-challenger-v6"
+    )
 
 
-def test_c_adaptive_candidate_refits_input_scaler_from_training_rows():
+def test_c_adaptive_candidate_uses_condition_normalization():
     model, bundle, active, context, _ = load_case(*PACKAGES[2])
     candidate = make_trainer(context).train_candidate(
         bundle,
@@ -412,8 +424,13 @@ def test_c_adaptive_candidate_refits_input_scaler_from_training_rows():
         path = Path(directory) / "checkpoint.npz"
         path.write_bytes(candidate.checkpoint_bytes)
         continued = import_baselines().model.Model.load(path)
-    assert candidate.config["input_refit"] is True
-    assert candidate.config["trials"][0]["input_refit"] is True
+    assert (
+        candidate.config["selected_plan"]["name"]
+        == "condition-late-life-selected"
+    )
+    assert candidate.config["selected_plan"]["condition_norm"] is True
+    assert candidate.config["selected_plan"]["max_training_rul"] == 300
+    assert "condition_normalizer" in continued.meta
 
 
 def test_strategy_history_can_promote_optional_replay_candidate():

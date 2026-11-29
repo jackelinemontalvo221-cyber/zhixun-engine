@@ -2,6 +2,7 @@ import pytest
 
 from zhixun_harness.budget import BudgetState
 from zhixun_harness.errors import BudgetExceeded, ConfigError
+from zhixun_harness.round_runner import _record_round_cpu
 
 
 def test_default_budget_forbids_tokens_and_labels():
@@ -18,6 +19,20 @@ def test_cpu_budget_accumulates():
     assert budget.remaining()["cpu_seconds"] == pytest.approx(0.5)
     with pytest.raises(BudgetExceeded):
         budget.consume_cpu(0.6)
+
+
+def test_round_cpu_excludes_training_already_charged_by_trainer():
+    budget = BudgetState.from_config({"cpu_seconds": 10.0})
+    accounted_before_training = budget.cpu_seconds
+    budget.consume_cpu(2.0)
+
+    _record_round_cpu(
+        budget,
+        elapsed_cpu=3.0,
+        accounted_before_training=accounted_before_training,
+    )
+
+    assert budget.cpu_seconds == pytest.approx(3.0)
 
 
 def test_stage_limit():

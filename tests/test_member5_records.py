@@ -74,6 +74,7 @@ def test_round_record_is_written_offline_without_network(tmp_path, monkeypatch):
         history_ids=["history-1"],
         model_call_ids=["call-1"],
         platform_ack={"received": True, "accepted": True, "source": "test"},
+        provenance={"kind": "contest"},
         output_root=tmp_path / "records",
     )
 

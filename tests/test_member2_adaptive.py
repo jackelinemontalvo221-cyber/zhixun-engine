@@ -49,7 +49,7 @@ def test_notes_carry_seed_new_fraction_and_update_hint(tmp_path):
     ctx.training_policy = {"max_candidates": 3, "max_epochs": 2}
     diag, d = _run(ctx, np.vstack([x_old, x_new]), np.r_[y_old, y_new])
     notes = json.loads(diag.notes)
-    assert notes["v"] == "member2-drift-v4"
+    assert notes["v"] == "member2-drift-v6"
     assert notes["model_seed"] == 1
     assert notes["new_fraction"] == pytest.approx(1 / 3, abs=1e-3)
     assert d.last_report["severity"] == "none"

@@ -186,3 +186,100 @@ def test_probe_fallback_preserves_parent_seed_zero(tmp_path, diagnosis):
     assert decision.action == "adaptive_update"
     assert decision.params == {"max_candidates": 1, "max_epochs": 1, "seed": 0}
     assert decider.last_record["status"] == "fallback"
+
+
+def test_c_training_gate_blocks_qwen_override_on_healthy_round(tmp_path, diagnosis):
+    notes = json.loads(diagnosis.notes)
+    notes.update(
+        severity="none",
+        current=38.0,
+        reference=38.0,
+        perf_drop=0.0,
+        new_fraction=0.1,
+        rows={"total": 50000, "new": 5000, "new_known": True, "validation": 2000},
+        training_gate={
+            "allowed": False,
+            "reason": "no measurable drop; update cadence is cooling down",
+        },
+        update_hint={"action": "no_update", "why": "cadence cooldown"},
+        model_seed=42,
+    )
+    healthy = replace(diagnosis, recommendation="no_update", notes=json.dumps(notes))
+    reply = json.dumps({
+        "action": "adaptive_update",
+        "params": {"max_candidates": 3, "max_epochs": 20, "seed": 42},
+        "rationale": "有新数据，尝试扩大搜索。",
+    })
+    gateway = Gateway(reply)
+    decider, budget = setup_decider(tmp_path, gateway)
+    decision = decider.decide(healthy, [], budget)
+
+    assert decision.action == "no_update"
+    assert decider.last_record["status"] == "fallback"
+    evidence = json.loads(gateway.calls[0][0][1]["content"])
+    assert evidence["allowed_actions"] == ["no_update"]
+    assert evidence["diagnosis"]["training_gate"]["allowed"] is False
+
+
+def test_healthy_update_due_only_allows_bounded_adaptive_update(tmp_path, diagnosis):
+    notes = json.loads(diagnosis.notes)
+    hint = {"action": "adaptive_update", "max_candidates": 1, "max_epochs": 20}
+    notes.update(
+        severity="none",
+        current=38.0,
+        reference=38.0,
+        perf_drop=0.0,
+        new_fraction=0.1,
+        rows={"total": 50000, "new": 5000, "new_known": True, "validation": 2000},
+        training_gate={"allowed": True, "reason": "bounded C cadence is due"},
+        update_hint=hint,
+        model_seed=42,
+    )
+    healthy = replace(diagnosis, recommendation="finetune", notes=json.dumps(notes))
+    reply = json.dumps({
+        "action": "retrain_full",
+        "params": {"epochs": 20, "seed": 42},
+        "rationale": "改用全量训练。",
+    })
+    gateway = Gateway(reply)
+    decider, budget = setup_decider(tmp_path, gateway)
+    decision = decider.decide(healthy, [], budget)
+
+    assert decision.action == "adaptive_update"
+    assert decision.params == {"max_candidates": 1, "max_epochs": 20, "seed": 42}
+    assert decider.last_record["status"] == "fallback"
+    evidence = json.loads(gateway.calls[0][0][1]["content"])
+    assert evidence["allowed_actions"] == ["adaptive_update", "no_update"]
+
+
+def test_healthy_round_cannot_expand_the_search_hint(tmp_path, diagnosis):
+    notes = json.loads(diagnosis.notes)
+    notes.update(
+        severity="none",
+        current=56.0,
+        reference=56.1,
+        perf_drop=-0.001,
+        new_fraction=0.1,
+        rows={"total": 50000, "new": 5000, "new_known": True, "validation": 2000},
+        training_gate={"allowed": True, "reason": "bounded C cadence is due"},
+        update_hint={
+            "action": "adaptive_update",
+            "max_candidates": 1,
+            "max_epochs": 20,
+        },
+        model_seed=42,
+    )
+    healthy = replace(diagnosis, recommendation="finetune", notes=json.dumps(notes))
+    reply = json.dumps({
+        "action": "adaptive_update",
+        "params": {"max_candidates": 3, "max_epochs": 20, "seed": 42},
+        "rationale": "扩大候选数量。",
+    })
+    gateway = Gateway(reply)
+    decider, budget = setup_decider(tmp_path, gateway)
+    decision = decider.decide(healthy, [], budget)
+
+    assert decision.action == "adaptive_update"
+    assert decision.params == {"max_candidates": 1, "max_epochs": 20, "seed": 42}
+    assert decider.last_record["status"] == "fallback"
+    assert "bounded update hint" in decider.last_record["fallback_reason"]

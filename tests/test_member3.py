@@ -141,6 +141,39 @@ def test_round_log_is_the_history_excerpt(tmp_path, diagnosis):
     assert "h-1" not in prompt["history_excerpt"]
 
 
+def test_later_rounds_receive_the_previous_experiment_and_result(tmp_path, diagnosis):
+    log = [
+        {
+            "round": 1,
+            "action": "adaptive_update",
+            "final_action": "promote",
+            "parent_metrics": {"rmse": 40.0},
+            "candidate_metrics": {"rmse": 38.0},
+            "gate": "promote",
+            "delta": 2.0,
+        },
+        {
+            "round": 2,
+            "action": "adaptive_update",
+            "final_action": "reject",
+            "parent_metrics": {"rmse": 39.0},
+            "candidate_metrics": {"rmse": 41.0},
+            "gate": "rollback",
+            "delta": -2.0,
+        },
+    ]
+    gateway = Gateway()
+    decider, budget = setup_decider(tmp_path, gateway, round_log=log)
+    decider.decide(diagnosis, [], budget)
+
+    prompt = json.loads(gateway.calls[0][0][1]["content"])
+    history = json.loads(prompt["history_excerpt"])
+    assert [item["round"] for item in history] == [1, 2]
+    assert history[0]["candidate_metrics"] == {"rmse": 38.0}
+    assert history[1]["gate"] == "rollback"
+    assert history[1]["delta"] == -2.0
+
+
 def test_adaptive_update_is_valid_and_uses_trainer_cost(tmp_path, diagnosis):
     reply = json.dumps({
         "action": "adaptive_update",

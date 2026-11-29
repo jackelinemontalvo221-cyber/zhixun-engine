@@ -32,12 +32,14 @@ import uuid
 import numpy as np
 
 from zhixun_harness.contracts import Diagnosis
+from member4 import conditioning
+from member4.validation import LATE_LIFE_MAX_RUL, late_life_bundle
 from ._compat import import_baselines
 from member4.strategy import probe_status, stable_round_streak
 
 from . import signals as sig
 
-VERSION = "member2-drift-v4"
+VERSION = "member2-drift-v6"
 MAX_ROWS = 50_000          # per side for distribution tests (C has 113k training rows)
 HISTORY_KEEP = 30
 UNLIMITED = 1e15           # Diagnosis.budget_remaining must be numbers; None limit -> this
@@ -112,7 +114,27 @@ class DriftDiagnoser:
 
         x = np.asarray(bundle.features, dtype=np.float64)
         y = None if bundle.targets is None else np.asarray(bundle.targets)
-        eval_bundle = getattr(ctx, "eval_bundle", None)
+        full_eval_bundle = getattr(ctx, "eval_bundle", None)
+        eval_bundle = full_eval_bundle
+        validation_view = "full"
+        validation_view_error = None
+        if (
+            task == "regression"
+            and str(bundle.task_id) == "C"
+            and full_eval_bundle is not None
+        ):
+            try:
+                eval_bundle = late_life_bundle(
+                    full_eval_bundle,
+                    max_rul=LATE_LIFE_MAX_RUL,
+                )
+                validation_view = f"late-life-rul-le-{LATE_LIFE_MAX_RUL}"
+            except (TypeError, ValueError) as exc:
+                # Never silently compare a late-life current score with a
+                # full-lifecycle reference.  The official evaluator supplies a
+                # late-life ``current_eval`` even when this view is unavailable.
+                eval_bundle = None
+                validation_view_error = f"{type(exc).__name__}: {exc}"[:200]
         x_val = None if eval_bundle is None else np.asarray(eval_bundle.features, dtype=np.float64)
         y_val = None if eval_bundle is None or eval_bundle.targets is None else np.asarray(eval_bundle.targets)
 
@@ -132,9 +154,38 @@ class DriftDiagnoser:
         current, current_source = self._current_score(metric, task, model, x_val, y_val, current_eval, n_classes)
         reference, ref_source = self._reference_score(metric, task, model, x_ref, y_ref, n_classes)
         drop = sig.degradation(metric, task, reference, current)
+        full_current = None
+        if (
+            task == "regression"
+            and str(bundle.task_id) == "C"
+            and model is not None
+            and full_eval_bundle is not None
+            and full_eval_bundle.targets is not None
+        ):
+            full_current = _metric_on(
+                metric,
+                task,
+                model,
+                np.asarray(full_eval_bundle.features, dtype=np.float64),
+                np.asarray(full_eval_bundle.targets),
+                n_classes,
+            )
         new_rows_score = None
         if model is not None and split == "old_vs_new_train" and y_new is not None and len(y_new):
-            new_rows_score = sig.metric_value(metric, task, y_new, model.predict(x_new), n_classes)
+            score_x, score_y = _late_life_training_slice(
+                x_new,
+                y_new,
+                task,
+                getattr(ctx, "dataset_key", None),
+            )
+            if len(score_y):
+                new_rows_score = sig.metric_value(
+                    metric,
+                    task,
+                    score_y,
+                    conditioning.predict(model, score_x),
+                    n_classes,
+                )
         drop_new = sig.degradation(metric, task, reference, new_rows_score)
         if current_source == "member2_validation":
             self.remember_first_seen(metric, current)
@@ -181,7 +232,8 @@ class DriftDiagnoser:
                 # permanent state.  Only a rise above every rate seen in earlier rounds is news.
                 seen = [h.get("clip_rate") for h in self._state("history.json", []) if h.get("clip_rate") is not None]
                 cov["clip_increase"] = cov["clip_rate"] - (max(seen) if seen else 0.0)
-                out_a, out_b = model.predict(a), model.predict(b)
+                out_a = conditioning.predict(model, a)
+                out_b = conditioning.predict(model, b)
                 if task == "classification":
                     cov["conf_drop"] = float(out_a.max(1).mean() - out_b.max(1).mean())
                 else:
@@ -250,9 +302,23 @@ class DriftDiagnoser:
         else:
             probe["suppressed_by_current_round"] = False
         probe_due = probe["due"]
+        training_gate = _training_cadence(
+            str(bundle.task_id),
+            severity,
+            no_new_rows,
+            ctx,
+        )
+        if probe_due:
+            training_gate.update(
+                allowed=True,
+                reason="stable champion: bounded periodic probe is due",
+                probe_override=True,
+            )
         recommendation, epochs, why = self._recommend(severity, cov, exhausted, ref_source, cpu_share_left,
                                                       no_new_rows=no_new_rows, new_fraction=new_fraction, probe_due=probe_due,
-                                                      probe_reason=probe["reason"])
+                                                      probe_reason=probe["reason"],
+                                                      idle_training_allowed=training_gate["allowed"],
+                                                      idle_training_reason=training_gate["reason"])
         rollback_hint = self._rollback_hint(metric, task, model, current, x_val, y_val, n_classes)
         if rollback_hint is not None:
             # Measured on the UCI / C-MAPSS streams: replacing training by a rollback lost
@@ -276,13 +342,23 @@ class DriftDiagnoser:
             "v": VERSION, "metric": metric, "current": _r(current), "current_src": current_source,
             "reference": _r(reference), "reference_src": ref_source, "perf_drop": _r(drop),
             "new_rows_score": _r(new_rows_score), "new_rows_drop": _r(drop_new),
-            "severity": severity, "split": split,
+            "severity": severity, "split": split, "validation_view": validation_view,
+            "validation_view_error": validation_view_error,
             "rows": {
                 "total": int(len(x)),
                 "new": int(mask.sum()) if mask is not None and len(mask) == len(x) else 0,
                 "new_known": bool(mask is not None and len(mask) == len(x)),
                 "validation": int(len(x_val)) if x_val is not None else 0,
             },
+            "full_validation": (
+                {
+                    "metric": metric,
+                    "current": _r(full_current),
+                    "purpose": "non_regression_audit_only",
+                }
+                if full_current is not None
+                else None
+            ),
             "signals": {k: (_r(v) if isinstance(v, float) else v) for k, v in cov.items()},
             "top_features": top, "rule": why, "epochs_hint": epochs,
             "model_seed": _model_seed(model),
@@ -290,6 +366,7 @@ class DriftDiagnoser:
             "probe_status": probe,
             "probe_due": probe_due,
             "stable_rounds": probe["stable_rounds"],
+            "training_gate": training_gate,
             "update_hint": _update_hint(severity, recommendation, ctx, cpu_share_left, probe=probe_due,
                                         new_fraction=new_fraction),
             "baseline_round": baseline_round,
@@ -304,8 +381,13 @@ class DriftDiagnoser:
         current_metrics = {k: float(v) for k, v in dict(current_eval).items()
                            if isinstance(v, (int, float)) and not isinstance(v, bool)}
         if current is not None:
-            current_metrics.setdefault(metric, float(current))
+            # The diagnosis metric always comes from the same validation view as
+            # its reference. ``current_eval`` may still carry an older full-life
+            # number for C and must never override the late-life score.
+            current_metrics[metric] = float(current)
             current_metrics[f"member2_{metric}"] = float(current)
+        if full_current is not None:
+            current_metrics["full_rmse" if metric == "rmse" else f"full_{metric}"] = float(full_current)
         if new_rows_score is not None:
             current_metrics[f"new_rows_{metric}"] = float(new_rows_score)
         return Diagnosis(
@@ -338,7 +420,9 @@ class DriftDiagnoser:
         """Current model on this round's validation set: our own computation when the model
         is available (same code path as the reference), otherwise member 5's number."""
         if model is not None and x_val is not None and y_val is not None and len(y_val):
-            return sig.metric_value(metric, task, y_val, model.predict(x_val), n_classes), "member2_validation"
+            return sig.metric_value(
+                metric, task, y_val, conditioning.predict(model, x_val), n_classes
+            ), "member2_validation"
         if metric in current_eval:
             return float(current_eval[metric]), "current_eval"
         return None, "none"
@@ -357,7 +441,14 @@ class DriftDiagnoser:
             return float(stored[sha][metric]), f"first_seen_round_{stored[sha].get('round')}"
         if model is not None and y_ref is not None and len(y_ref):
             # optimistic (the model has seen these rows); only used before any better reference exists
-            return _metric_on(metric, task, model, x_ref, y_ref, n_classes), "in_sample_training_rows"
+            score_x, score_y = _late_life_training_slice(
+                x_ref,
+                y_ref,
+                task,
+                getattr(ctx, "dataset_key", None),
+            )
+            if len(score_y):
+                return _metric_on(metric, task, model, score_x, score_y, n_classes), "in_sample_training_rows"
         last = reference.get("last_round") or {}
         if metric in last:
             return float(last[metric]), "last_round"
@@ -365,7 +456,9 @@ class DriftDiagnoser:
 
     @staticmethod
     def _recommend(severity, cov, exhausted, ref_source, cpu_share_left=None, no_new_rows=False,
-                   probe_due=False, probe_reason="probe not due", new_fraction=None):
+                   probe_due=False, probe_reason="probe not due", new_fraction=None,
+                   idle_training_allowed=True,
+                   idle_training_reason="training cadence allows an update"):
         if "cpu_seconds" in exhausted:
             return "no_update", 0, "CPU 预算已用完，保持当前模型"
         if severity == "none" and no_new_rows:
@@ -380,6 +473,8 @@ class DriftDiagnoser:
             return "retrain_full", EPOCHS_HINT["severe"], "成绩明显下降（超过严重阈值），用全部数据续训"
         if severity == "mild":
             return "finetune", EPOCHS_HINT["mild"], "成绩轻度下降，小步续训"
+        if severity == "none" and not idle_training_allowed:
+            return "no_update", 0, f"成绩未降，本轮不训练（{idle_training_reason}）"
         if severity == "none" and cov.get("clip_increase", 0) > TH["clip_rate"]:
             return "finetune", EPOCHS_HINT["light"], "成绩未降，但不少输入超出训练时的范围，轻量续训预防"
         if severity == "none" and cov.get("unseen_regime_share", 0) > 0.05:
@@ -417,7 +512,9 @@ class DriftDiagnoser:
                 continue
             try:
                 old = import_baselines().model.Model.load(path)
-                score = sig.metric_value(metric, task, y_val, old.predict(x_val), n_classes)
+                score = sig.metric_value(
+                    metric, task, y_val, conditioning.predict(old, x_val), n_classes
+                )
             except Exception:
                 continue
             if task == "classification":
@@ -515,11 +612,25 @@ def _metric_on(metric, task, model, x, y, n_classes):
     if len(x) > MAX_ROWS:
         idx = np.random.default_rng(1).choice(len(x), MAX_ROWS, replace=False)
         x, y = x[idx], np.asarray(y)[idx]
-    return sig.metric_value(metric, task, y, model.predict(x), n_classes)
+    return sig.metric_value(metric, task, y, conditioning.predict(model, x), n_classes)
 
 
 def _take(y, mask):
     return None if y is None else y[mask]
+
+
+def _late_life_training_slice(x, y, task, dataset_key):
+    """Use the C late-life horizon for training-row reference scores too."""
+
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y)
+    if task != "regression" or str(dataset_key) != "C":
+        return x, y
+    targets = np.asarray(y, dtype=np.float64).reshape(-1)
+    selected = np.flatnonzero(
+        (targets >= 0.0) & (targets <= LATE_LIFE_MAX_RUL)
+    )
+    return x[selected], y[selected]
 
 
 def _sample(x, rng):
@@ -592,14 +703,123 @@ def _stable_streak(round_log) -> int:
     return stable_round_streak(round_log)
 
 
+TRAINING_ROUND_ACTIONS = frozenset(
+    {"adaptive_update", "finetune", "retrain_full", "retrain_recent"}
+)
+NO_PROMOTION_FINALS = frozenset({"reject", "keep", "failed"})
+
+
+def _training_cadence(task_id, severity, no_new_rows, ctx) -> dict:
+    """Execution-facing cadence for no-drop C rounds.
+
+    A measurable late-life regression bypasses cadence.  Otherwise C allows at
+    most one ordinary data-driven update per ``idle_update_interval`` rounds and
+    adds a short cooldown after repeated rejected searches.  A new batch alone
+    must not automatically buy another expensive search when the same-view
+    validation metric has not moved.
+    """
+
+    policy = getattr(ctx, "training_policy", {}) or {}
+    result = {
+        "task_id": str(task_id),
+        "allowed": True,
+        "reason": "measurable degradation or no C-specific cadence",
+        "interval": 1,
+        "rounds_since_training": None,
+        "failed_attempts": 0,
+        "failure_cooldown_remaining": 0,
+        "probe_override": False,
+    }
+    if str(task_id) != "C":
+        return result
+    try:
+        interval = max(1, int(policy.get("idle_update_interval", 2)))
+        failure_limit = max(1, int(policy.get("search_failure_limit", 2)))
+        failure_cooldown = max(
+            0, int(policy.get("search_failure_cooldown_rounds", 3))
+        )
+    except (TypeError, ValueError):
+        result.update(allowed=False, reason="invalid C training cadence policy")
+        return result
+    result["interval"] = interval
+    if severity in ("mild", "severe"):
+        result["reason"] = "measurable late-life degradation: cadence bypassed"
+        return result
+    if no_new_rows:
+        result.update(
+            allowed=False,
+            reason="no new training rows and no measurable drop",
+        )
+        return result
+
+    current_round = getattr(ctx, "round_index", None)
+    if type(current_round) is not int:
+        result.update(
+            allowed=False,
+            reason="round index unavailable: cadence cannot prove an update is due",
+        )
+        return result
+    last_training_round = None
+    failed_attempts = 0
+    for item in reversed(list(getattr(ctx, "round_log", []) or [])):
+        if not isinstance(item, dict):
+            continue
+        if item.get("action") not in TRAINING_ROUND_ACTIONS:
+            continue
+        item_round = item.get("round")
+        if last_training_round is None and type(item_round) is int:
+            last_training_round = item_round
+        if item.get("final_action") in NO_PROMOTION_FINALS:
+            failed_attempts += 1
+            continue
+        # A promotion or rollback starts a new active-model epoch.  Older
+        # failures no longer describe the current champion.
+        break
+
+    if last_training_round is not None:
+        elapsed = max(0, current_round - last_training_round)
+        result["rounds_since_training"] = elapsed
+        if elapsed < interval:
+            result.update(
+                allowed=False,
+                reason=(
+                    "no measurable drop; C ordinary updates are at least "
+                    f"{interval} rounds apart"
+                ),
+            )
+            return result
+    result["failed_attempts"] = failed_attempts
+    if failed_attempts >= failure_limit:
+        elapsed = (
+            max(0, current_round - last_training_round)
+            if last_training_round is not None
+            else failure_cooldown
+        )
+        remaining = max(0, failure_cooldown - elapsed)
+        result["failure_cooldown_remaining"] = remaining
+        if remaining:
+            result.update(
+                allowed=False,
+                reason=(
+                    f"{failed_attempts} recent searches produced no promotion; "
+                    f"cooldown has {remaining} round(s) remaining"
+                ),
+            )
+            return result
+    result.update(
+        allowed=True,
+        reason="no measurable drop, but the bounded C update cadence is due",
+    )
+    return result
+
+
 def _update_hint(severity, recommendation, ctx, cpu_share_left=None, probe=False, new_fraction=None):
     """How big member 4's adaptive search should be this round (a hint for member 3 / Qwen).
 
-    Measured with ``member2.compare`` (A and C, 3 seeds): degraded rounds need the full task
-    default; on rounds without a measurable drop the full search is as good (A) or better (C)
-    than one candidate x one epoch and CPU is not the constraint, so the light search is
-    only used once less than ``IDLE_MIN_CPU_SHARE`` of the CPU budget is left.  Returns None when the trainer
-    does not offer ``adaptive_update``.
+    Degraded rounds use the full task search.  Healthy C rounds are capped by
+    ``idle_max_candidates``/``idle_max_epochs`` and by the execution cadence in
+    ``_training_cadence``.  Returns None when the trainer does not offer
+    ``adaptive_update``.
     """
     supported = tuple(getattr(ctx, "supported_actions", ()) or ())
     if "adaptive_update" not in supported:
@@ -622,13 +842,20 @@ def _update_hint(severity, recommendation, ctx, cpu_share_left=None, probe=False
             "why": "stable champion: bounded periodic champion/challenger probe",
         }
     if severity == "none" and recommendation in ("finetune", "retrain_full", "retrain_recent"):
+        if str(getattr(ctx, "dataset_key", "")) == "C":
+            size = {
+                "max_candidates": int(policy.get("idle_max_candidates", 1)),
+                "max_epochs": int(policy.get("idle_max_epochs", 20)),
+            }
+            return {
+                "action": "adaptive_update",
+                **size,
+                "why": "no measurable drop: bounded C idle update within cadence",
+            }
         log = list(getattr(ctx, "round_log", []) or [])
         if not any(isinstance(item, dict) and item.get("final_action") == "promote" for item in log):
-            # Platform trials 0.2.4 / 0.2.6: B/C training rows hardly change between rounds,
-            # so the first update is the one that can use the whole training projection, yet
-            # the idle hint capped C at 1 candidate x 2 epochs and C's hidden RMSE stayed at
-            # (0.2.4: 56.22) or behind (0.2.6: 56.59) the static baseline's 56.23.  Until
-            # something has been promoted, the task's full portfolio runs.
+            # B's first update is the one that can use the whole training
+            # projection, so keep its established full-portfolio behavior.
             size = {"max_candidates": int(policy.get("max_candidates", 2)),
                     "max_epochs": int(policy.get("max_epochs", 3))}
             return {"action": "adaptive_update", **size, "why": "first update of the run: full search"}

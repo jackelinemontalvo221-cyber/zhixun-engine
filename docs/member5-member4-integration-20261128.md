@@ -22,7 +22,7 @@
 `rows.validation`，`rows.new_known` 表示行差分是否可用。
 
 策略版本升级为 `member4-champion-challenger-v4`，决策提示升级为
-`member3-decision-v7`。稳定空闲轮在探测未到期或 CPU 低于 25% 时只允许
+`member3-decision-v9`。稳定空闲轮在探测未到期或 CPU 低于 25% 时只允许
 保持父模型或已验证回滚；探测回退也会保留合法的父模型 seed `0`。
 
 原子目录/文件替换统一使用 Windows 瞬时占用重试：仅对 WinError 5、32、33

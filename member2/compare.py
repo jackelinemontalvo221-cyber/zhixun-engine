@@ -177,9 +177,18 @@ def prepare(task, stream):
 # ----------------------------------------------------------------------------- scoring
 
 def score(task, model, bundle):
+    from member4 import conditioning
+
+    prediction = conditioning.predict(model, bundle.features)
     if task == "A":
-        return float(sig.macro_f1(bundle.targets, model.predict(bundle.features).argmax(1), len(A_CLASSES)))
-    return float(sig.rmse(bundle.targets, model.predict(bundle.features)))
+        return float(
+            sig.macro_f1(
+                bundle.targets,
+                prediction.argmax(1),
+                len(A_CLASSES),
+            )
+        )
+    return float(sig.rmse(bundle.targets, prediction))
 
 
 def better(task, a, b):

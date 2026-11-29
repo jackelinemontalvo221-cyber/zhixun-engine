@@ -95,6 +95,69 @@ def test_compare_metrics_handles_lower_is_better():
     assert delta == pytest.approx(1.0)
 
 
+def test_full_life_rmse_is_a_strict_non_regression_guard():
+    promoted, _, _ = compare_metrics(
+        {"rmse": 10.0, "full_rmse": 20.0},
+        {"rmse": 9.0, "full_rmse": 19.5},
+        metric_name="rmse",
+        direction="minimize",
+        min_delta=0.0,
+        max_regression=0.02,
+    )
+    rejected, _, reasons = compare_metrics(
+        {"rmse": 10.0, "full_rmse": 20.0},
+        {"rmse": 9.0, "full_rmse": 20.5},
+        metric_name="rmse",
+        direction="minimize",
+        min_delta=0.0,
+        max_regression=0.02,
+    )
+
+    assert promoted == "promote"
+    assert rejected == "rollback"
+    assert any("strict auxiliary metric regressed" in reason for reason in reasons)
+
+
+def test_c_gate_uses_late_life_primary_and_reports_full_life_separately(tmp_path):
+    from tests.test_member4_trainer import PACKAGES, load_case
+
+    _model, stage_bundle, _old_active, context, _checkpoint = load_case(*PACKAGES[2])
+    candidate_payload = b"candidate-c"
+    active = active_model(stage_bundle.task_id, b"active-c")
+    candidate = candidate_model(stage_bundle, active, candidate_payload)
+
+    def evaluator(path, received_bundle):
+        is_candidate = Path(path).read_bytes() == candidate_payload
+        late_life = "late-life" in received_bundle.stage_id
+        if late_life:
+            return {
+                "rmse": 9.0 if is_candidate else 10.0,
+                "mae": 4.0 if is_candidate else 4.5,
+            }
+        return {
+            "rmse": 20.0 if is_candidate else 19.0,
+            "mae": 10.0 if is_candidate else 9.0,
+        }
+
+    gate = EvaluationGate(checkpoint_evaluator=evaluator)
+    gate.bind_round(SimpleNamespace(checkpoint_path=context.checkpoint_path))
+    result = gate.evaluate_and_commit(
+        stage_bundle,
+        candidate,
+        active,
+        gate_dict(metric_name="rmse", direction="minimize", min_delta=0.0),
+        eval_bundle=context.eval_bundle,
+    )
+
+    assert result.baseline_metrics["rmse"] == 10.0
+    assert result.candidate_metrics["rmse"] == 9.0
+    assert result.baseline_metrics["full_rmse"] == 19.0
+    assert result.candidate_metrics["full_rmse"] == 20.0
+    assert result.gate == "rollback"
+    assert any("[late-life]" in reason for reason in result.reasons)
+    assert any("[full-life]" in reason for reason in result.reasons)
+
+
 def test_compare_metrics_does_not_promote_tie():
     decision, delta, _ = compare_metrics(
         {"macro_f1": 0.70},
