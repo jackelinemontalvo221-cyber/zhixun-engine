@@ -4,6 +4,41 @@ from __future__ import annotations
 import numpy as np
 
 
+def restrict_lifecycle_step(parent, model, train_x, train_y):
+    """Project one Adam epoch onto parameter directions shared by all three RUL bands."""
+    # At the parent, the sign of residual * output derivative is the local
+    # descent direction for squared error. Common positive scale factors cancel.
+    sums = {key: np.zeros((3, *value.shape)) for key, value in parent.params.items()}
+    # Keep the narrow matrix products small on the two-core evaluation CPU.
+    # Every training row still contributes to the same three gradient sums.
+    chunk_size = 128
+    for start in range(0, len(train_y), chunk_size):
+        rows = slice(start, start + chunk_size)
+        inputs = parent.normalized(train_x[rows])
+        hidden, raw = parent.forward(inputs)
+        y = train_y[rows]
+        prediction = raw[:, 0] * parent.meta["target_scale"] + parent.meta["target_mean"]
+        residual = ((y - prediction) * (prediction > 0))[:, None]
+        hidden_grad = residual * (1. - hidden**2) * parent.params["w2"][:, 0]
+        for i, mask in enumerate((y <= 200, (y > 200) & (y <= 300), y > 300)):
+            sums["w1"][i] += inputs[mask].T @ hidden_grad[mask]
+            sums["b1"][i] += hidden_grad[mask].sum(axis=0)
+            sums["w2"][i] += hidden[mask].T @ residual[mask]
+            sums["b2"][i] += residual[mask].sum(axis=0)
+
+    steps = model.meta["steps"] - parent.meta["steps"]
+    kept = 0
+    for key, before in parent.params.items():
+        delta = model.params[key] - before
+        keep = np.all(sums[key] * delta > 0, axis=0)
+        kept += int(keep.sum())
+        model.params[key][~keep] = before[~keep]
+        # Frozen coordinates receive zero gradient during elapsed Adam steps.
+        model.first[key][~keep] = .9**steps * parent.first[key][~keep]
+        model.second[key][~keep] = .999**steps * parent.second[key][~keep]
+    return kept
+
+
 def lifecycle_adjustment(model, train_x, train_y):
     """Find a first-layer step with aligned training gradients across RUL bands."""
     y = np.asarray(train_y, dtype=float)

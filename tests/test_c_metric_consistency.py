@@ -13,8 +13,21 @@ from member2.drift import DriftDiagnoser
 from member4 import conditioning
 from member4.trainer import _validation_metrics
 from member4.validation import late_life_bundle
+from member5.metrics import evaluate_checkpoint_details
 from tests.test_member4_trainer import PACKAGES, load_case
 from zhixun_harness.budget import BudgetState
+
+
+def test_c_horizon_rmse_is_computed_on_the_matching_validation_rows():
+    model, _, _, context, checkpoint = load_case(*PACKAGES[2])
+    bundle = context.eval_bundle
+    metrics, _ = evaluate_checkpoint_details(checkpoint, bundle)
+    errors = conditioning.predict(model, bundle.features).reshape(-1) - bundle.targets
+    for name, mask in (("rmse_rul_201_300", (bundle.targets > 200) & (bundle.targets <= 300)),
+                       ("rmse_rul_gt_300", bundle.targets > 300)):
+        assert metrics[name] == pytest.approx(np.sqrt(np.mean(errors[mask] ** 2)))
+    late, _ = evaluate_checkpoint_details(checkpoint, late_life_bundle(bundle))
+    assert "rmse_rul_201_300" not in late and "rmse_rul_gt_300" not in late
 
 
 def test_c_diagnosis_uses_late_life_for_current_and_reference():

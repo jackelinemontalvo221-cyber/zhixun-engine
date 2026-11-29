@@ -14,7 +14,7 @@ import numpy as np
 
 from member4 import conditioning
 from member4.head_calibration import output_adjustment
-from member4.hidden_calibration import hidden_adjustment, lifecycle_adjustment
+from member4.hidden_calibration import hidden_adjustment, lifecycle_adjustment, restrict_lifecycle_step
 from member4.policy import POLICIES, candidate_plans, policy_hints
 from member4.replay import load_buffer, update_buffer
 from member4.strategy import (
@@ -86,8 +86,9 @@ def _metric_scores(task_type, targets, predictions, classes) -> dict[str, float]
     return metrics
 
 
-def _validation_metrics(model, bundle) -> dict[str, float]:
-    predictions = conditioning.predict(model, bundle.features)
+def _validation_metrics(model, bundle, *, predictions=None) -> dict[str, float]:
+    if predictions is None:
+        predictions = conditioning.predict(model, bundle.features)
     metrics = _metric_scores(
         bundle.task_type,
         bundle.targets,
@@ -879,6 +880,9 @@ class CandidateTrainer:
         values = np.asarray(targets)
         if weighting == "c_lifecycle":
             return np.where(values <= LATE_LIFE_MAX_RUL, 1.0, 0.35)
+        if weighting == "c_refresh_midlife":
+            return np.select([values <= LATE_LIFE_MAX_RUL, values <= 300],
+                             [1.0, 2.0], default=0.35)
         if weighting == "group_balance":
             if groups is None or len(groups) != len(values):
                 return None
@@ -962,7 +966,18 @@ class CandidateTrainer:
         budget.check_cpu(estimated_cpu)
 
         parent_model = import_baselines().model.Model.load(self.context.checkpoint_path)
-        parent_metrics = _validation_metrics(parent_model, validation)
+        parent_predictions = conditioning.predict(parent_model, validation.features)
+        parent_metrics = _validation_metrics(parent_model, validation, predictions=parent_predictions)
+        if (str(bundle.task_id) == "C" and max_candidates == max_epochs == 1
+                and (getattr(self.context, "round_index", None) or 0) > 1
+                and plans[0]["name"] == "light-recent"
+                and _long_horizon_units(bundle.targets, bundle.group_ids) >= 2
+                and min(np.count_nonzero(mask) for mask in (
+                    bundle.targets <= 200, (bundle.targets > 200) & (bundle.targets <= 300),
+                    bundle.targets > 300)) >= 32):
+            plans = [{"name": "lifecycle-consensus", "action": "retrain_full", "max_epochs": 1,
+                      "learning_rate": .0001, "weighting": "c_refresh_midlife",
+                      "anchor_lambda": .001, "worst_penalty": .5}]
         parent_full_metrics = (
             _validation_metrics(parent_model, full_validation)
             if str(validation.task_id) == "C"
@@ -970,8 +985,6 @@ class CandidateTrainer:
             else None
         )
         parent_score = float(parent_metrics[metric_name])
-        # The parent never changes during the search, so predict it once.
-        parent_predictions = conditioning.predict(parent_model, validation.features)
         parent_worst_batch = (
             _worst_batch_rmse(validation.targets, parent_predictions)
             if validation.task_type == "regression" and metric_name == "rmse"
@@ -1173,6 +1186,10 @@ class CandidateTrainer:
                         anchor_lambda=anchor_lambda if use_anchor else 0.0,
                     )
                     total_row_epochs += len(epoch_x)
+                    if plan["name"] == "lifecycle-consensus":
+                        trial["retained_parameters"] = restrict_lifecycle_step(
+                            parent_model, model, epoch_x, epoch_y
+                        )
                     if plan.get("swa") and not curriculum:
                         snapshots.append(
                             {name: value.copy() for name, value in model.params.items()}

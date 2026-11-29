@@ -473,6 +473,39 @@ def test_c_shift_short_update_passes_existing_gate_with_two_slots(tmp_path, monk
     assert rows[1]["gate"] == "promote"
 
 
+def test_c_one_slot_small_refresh_only_keeps_consistent_parameter_updates(tmp_path):
+    parent, train, active, ctx, _ = load_case(*PACKAGES[2])
+    ctx.round_index = 7
+    ctx.new_rows.new_mask[:] = False
+    ctx.new_rows.new_mask[::45] = True
+    decision = make_decision(action="adaptive_update", max_candidates=1, max_epochs=1)
+    limits = budget()
+    candidate = make_trainer(ctx).train_candidate(train, decision, active, limits)
+    trial, = candidate.config["trials"]
+    assert trial["name"] == "lifecycle-consensus"
+    assert trial["weighting"] == "c_refresh_midlife"
+    np.testing.assert_array_equal(
+        make_trainer(ctx)._sample_weights(train, [200, 201, 300, 301], trial["weighting"]),
+        [1., 2., 2., .35],
+    )
+    assert len(trial["epochs"]) == limits.training_trials == 1
+    assert candidate.parent_checkpoint_sha256 == active.checkpoint_sha256
+
+    path = tmp_path / "checkpoint.npz"
+    path.write_bytes(candidate.checkpoint_bytes)
+    model = import_baselines().model.Model.load(path)
+    assert model.meta["epochs"] == parent.meta["epochs"] + 1
+    steps = model.meta["steps"] - parent.meta["steps"]
+    changed = 0
+    for key, before in parent.params.items():
+        frozen = model.params[key] == before
+        changed += np.count_nonzero(~frozen)
+        np.testing.assert_allclose(model.first[key][frozen], .9**steps * parent.first[key][frozen])
+        np.testing.assert_allclose(model.second[key][frozen], .999**steps * parent.second[key][frozen])
+    assert changed == trial["retained_parameters"]
+    assert changed < sum(value.size for value in parent.params.values())
+
+
 def test_strategy_history_can_promote_optional_replay_candidate():
     plans = candidate_plans(
         "B",

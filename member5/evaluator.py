@@ -527,6 +527,12 @@ class EvaluationGate:
             min_delta=min_delta,
             max_regression=max_regression,
         )
+        # Attach horizon diagnostics only after the gate has made its decision.
+        if baseline_full_metrics is not None:
+            for name in ("rmse_rul_201_300", "rmse_rul_gt_300"):
+                if name in baseline_full_metrics and name in candidate_full_metrics:
+                    baseline_metrics[name] = baseline_full_metrics[name]
+                    candidate_metrics[name] = candidate_full_metrics[name]
         reasons = list(reasons)
         if (
             str(bundle.task_id) == "C"

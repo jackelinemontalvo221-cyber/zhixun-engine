@@ -211,6 +211,12 @@ def evaluate_checkpoint_details(
         metrics, details = regression_metrics(bundle.targets, predictions)
         if str(bundle.task_id) == "C":
             metrics["nasa_score"] = nasa_asymmetric_score(bundle.targets, predictions)
+            targets = np.asarray(bundle.targets, dtype=float).reshape(-1)
+            errors = np.asarray(predictions, dtype=float).reshape(-1) - targets
+            for name, mask in (("rmse_rul_201_300", (targets > 200) & (targets <= 300)),
+                               ("rmse_rul_gt_300", targets > 300)):
+                if mask.any():
+                    metrics[name] = float(np.sqrt(np.mean(np.square(errors[mask]))))
     else:
         raise EvaluationError(f"unsupported task type: {bundle.task_type}")
     details.update(

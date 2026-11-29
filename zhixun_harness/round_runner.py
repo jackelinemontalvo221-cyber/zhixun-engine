@@ -367,6 +367,10 @@ def _round_summary(rnd, diagnosis, decision, final_action, current, evaluation, 
         "parent_artifact_id": str(rnd.parent.artifact_id),
     }
     if evaluation is not None:
+        if "full_rmse" in evaluation.baseline_metrics:
+            summary["gate_parent_metrics"] = {
+                k: round(float(v), 6) for k, v in evaluation.baseline_metrics.items()
+            }
         summary["candidate_metrics"] = {k: round(float(v), 6) for k, v in evaluation.candidate_metrics.items()}
         summary["gate"] = evaluation.gate
         summary["delta"] = round(float(evaluation.delta), 6)
