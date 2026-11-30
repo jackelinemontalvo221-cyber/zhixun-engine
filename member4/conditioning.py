@@ -14,11 +14,17 @@ A_BLOCKS = 16
 A_BLOCK_SIZE = 8
 
 
-def fit_bearing_normalizer(features: np.ndarray) -> dict:
+def fit_bearing_normalizer(features: np.ndarray, *, first_round: bool = False) -> dict:
     """Fit a robust scale on training vibration snapshots for the B model."""
     x = np.asarray(features, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != 34 or not len(x):
         raise ValueError("bearing normalization requires 34 vibration features")
+    if first_round:
+        # The initial B search selects epochs in the v1 input space.
+        lower, center, upper = np.percentile(x, [25, 50, 75], axis=0)
+        scale = (upper - lower) / 1.349
+        scale = np.where(scale > 1e-10, scale, np.maximum(x.std(axis=0), 1e-8))
+        return {"version": "bearing-asinh-v1", "center": center.tolist(), "scale": scale.tolist()}
     # Compress amplitude and spectral-energy tails before estimating their
     # location. Signed channels such as skewness use the same monotone map.
     pivot = np.median(np.abs(x), axis=0)

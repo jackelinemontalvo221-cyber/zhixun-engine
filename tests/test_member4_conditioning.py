@@ -33,6 +33,24 @@ def test_bearing_transform_preserves_v1_and_handles_constant_signed_channels():
     np.testing.assert_allclose(conditioning.model_inputs(model, x[-1:]), transformed[-1:])
 
 
+def test_first_bearing_search_reproduces_v1_validation(tmp_path):
+    _, bundle, active, ctx, _ = load_case("B", "cpu-b-rul-20261110-v1")
+    ctx.round_index = 1
+    trainer = CandidateTrainer()
+    trainer.bind_round(ctx)
+    candidate = trainer.train_candidate(
+        bundle, make_decision(action="adaptive_update", max_candidates=1, max_epochs=5),
+        active, budget(),
+    )
+    checkpoint = tmp_path / "checkpoint.npz"
+    checkpoint.write_bytes(candidate.checkpoint_bytes)
+    model = import_baselines().model.Model.load(checkpoint)
+    assert model.meta["bearing_normalizer"]["version"] == "bearing-asinh-v1"
+    metrics = _validation_metrics(model, ctx.eval_bundle)
+    assert metrics["rmse"] == pytest.approx(553.088326, abs=1e-5)
+    assert metrics["mae"] == pytest.approx(451.145970, abs=1e-5)
+
+
 def test_gas_augmentation_preserves_labels_and_sensor_blocks():
     from member4.trainer import _augment
 

@@ -1140,7 +1140,9 @@ class CandidateTrainer:
                     )
                     trial["gas_block_norm"] = True
                 if plan.get("bearing_norm"):
-                    model.meta["bearing_normalizer"] = conditioning.fit_bearing_normalizer(train_x)
+                    model.meta["bearing_normalizer"] = conditioning.fit_bearing_normalizer(
+                        train_x, first_round=getattr(self.context, "round_index", None) == 1
+                    )
                     trial["bearing_norm"] = True
                 # The active checkpoint may already carry a transform even
                 # when a light/replay plan does not fit a new one.
