@@ -109,7 +109,10 @@ def evaluate_group_audit(
     groups = list(bundle.group_ids)
     if len(groups) != bundle.sample_count:
         raise ValueError("bundle group_ids do not match sample_count")
-    unique = sorted(set(groups))
+    by_group = {}
+    for position, group in enumerate(groups):
+        by_group.setdefault(group, []).append(position)
+    unique = sorted(by_group)
     if not unique:
         return {
             "schema_version": GROUP_AUDIT_SCHEMA,
@@ -130,10 +133,7 @@ def evaluate_group_audit(
     records = []
     warnings = []
     for index, group in enumerate(unique, 1):
-        positions = np.asarray(
-            [position for position, value in enumerate(groups) if value == group],
-            dtype=np.int64,
-        )
+        positions = np.asarray(by_group[group], dtype=np.int64)
         targets = None if bundle.targets is None else np.asarray(bundle.targets)[positions]
         subset = replace(
             bundle,

@@ -12,6 +12,7 @@ import time
 import uuid
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -23,7 +24,7 @@ from zhixun_harness.fsutil import replace_with_retry
 from zhixun_harness.hashing import sha256_bytes
 from zhixun_harness.official import import_baselines
 from member4.validation import LATE_LIFE_MAX_RUL, late_life_bundle
-from .metrics import evaluate_checkpoint_details
+from .metrics import evaluate_checkpoint_details, evaluate_model_details
 from .robustness import (
     evaluate_group_audit,
     evaluate_robustness,
@@ -459,11 +460,21 @@ class EvaluationGate:
                     for name in ("rmse", "mae"):
                         baseline_metrics[f"full_{name}"] = baseline_full_metrics[name]
                         candidate_metrics[f"full_{name}"] = candidate_full_metrics[name]
+                audit_metrics = self._checkpoint_evaluator
+                if audit_metrics is evaluate_checkpoint:
+                    # Only these two verified paths are used during this audit.
+                    # Discard the cache before a new candidate or round.
+                    load_model = lru_cache(maxsize=2)(import_baselines().model.Model.load)
+
+                    def audit_metrics(path, subset):
+                        metrics, _ = evaluate_model_details(load_model(path), subset)
+                        return metrics
+
                 settings = gate.get("robustness_audit")
                 if isinstance(settings, dict) and settings.get("enabled") is True:
                     try:
                         robustness = evaluate_robustness(
-                            checkpoint_evaluator=self._checkpoint_evaluator,
+                            checkpoint_evaluator=audit_metrics,
                             baseline_path=self.context.checkpoint_path,
                             candidate_path=checkpoint,
                             bundle=target,
@@ -488,7 +499,7 @@ class EvaluationGate:
                 if isinstance(group_settings, dict) and group_settings.get("enabled") is True:
                     try:
                         group_audit = evaluate_group_audit(
-                            checkpoint_evaluator=self._checkpoint_evaluator,
+                            checkpoint_evaluator=audit_metrics,
                             baseline_path=self.context.checkpoint_path,
                             candidate_path=checkpoint,
                             bundle=target,

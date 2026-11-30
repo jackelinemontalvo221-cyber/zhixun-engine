@@ -17,6 +17,38 @@ from zhixun_harness.official import OfficialPredictor, import_baselines
 from zhixun_harness.hashing import file_sha256
 
 
+def test_bearing_transform_preserves_v1_and_handles_constant_signed_channels():
+    x = np.tile(np.linspace(-4, 4, 11)[:, None], (1, 34))
+    x[:, 0] = 0
+    model = SimpleNamespace(mean=np.arange(34.), scale=np.full(34, 2.),
+                            meta={"bearing_normalizer": {
+                                "version": "bearing-asinh-v1", "center": [1.] * 34, "scale": [2.] * 34}})
+    np.testing.assert_allclose(conditioning.model_inputs(model, x),
+                               model.mean + model.scale * np.arcsinh((x - 1.) / 2.))
+    model.meta["bearing_normalizer"] = conditioning.fit_bearing_normalizer(x)
+    transformed = conditioning.model_inputs(model, x)
+    assert np.isfinite(transformed).all()
+    assert np.all(np.diff(transformed[:, 1]) > 0)
+    np.testing.assert_array_equal(transformed[:, 0], np.zeros(len(x)))
+    np.testing.assert_allclose(conditioning.model_inputs(model, x[-1:]), transformed[-1:])
+
+
+def test_gas_augmentation_preserves_labels_and_sensor_blocks():
+    from member4.trainer import _augment
+
+    # All eight channels coincide within a sensor, so the common drift
+    # must preserve their equality, while different sensors can diverge.
+    x = np.broadcast_to(np.arange(12.)[:, None], (12, 128)).copy()
+    y = np.arange(12) % 6
+    augmented, targets = _augment(x, y, "sensor_gain")
+    np.testing.assert_array_equal(augmented[:12], x)
+    np.testing.assert_array_equal(targets, np.tile(y, 2))
+    blocks = augmented[12:].reshape(12, 16, 8)
+    assert np.all(blocks == blocks[:, :, :1])
+    assert np.any(blocks[:, 0, 0] != blocks[:, 1, 0])
+    np.testing.assert_array_equal(_augment(x[:, :8], y, "sensor_gain")[0], x[:, :8])
+
+
 def test_long_life_weights_require_underprediction_and_both_life_signals():
     model = SimpleNamespace(predict=lambda inputs: inputs[:, 0])
     x = np.array([[140.], [190.], [200.], [170.]])
@@ -259,6 +291,10 @@ def test_gas_block_checkpoint_predicts_through_official_predictor(monkeypatch):
             inputs={"features": raw[0].tolist()},
         )
         actual = OfficialPredictor().predict(sample, root)
+        from zhixun_harness.errors import EvaluationError
+        wrong_field = SimpleNamespace(task="classification", inputs={"other": raw[0].tolist()})
+        with pytest.raises(EvaluationError, match="schema"):
+            OfficialPredictor().predict(wrong_field, root)
 
     assert [item["label"] for item in actual] == list(loaded.meta["classes"])
     assert np.allclose(
@@ -266,3 +302,28 @@ def test_gas_block_checkpoint_predicts_through_official_predictor(monkeypatch):
         expected,
         atol=1e-12,
     )
+
+
+def test_prediction_vectors_keep_checkpoint_order_and_validate_each_row():
+    from zhixun_harness.errors import EvaluationError
+    from zhixun_harness.official import _prediction_values
+
+    package = import_baselines()
+    first = {"settings": [1.], "sensors": [2., 3.]}
+    paths, expected = package.data.flatten(first)
+    model = SimpleNamespace(meta={"paths": paths})
+    assert _prediction_values(package, model, first) == expected
+    assert _prediction_values(package, model, {"sensors": [4., 5.], "settings": [6.]}) == [4., 5., 6.]
+    for invalid in ({"settings": [1., 2.], "sensors": [3.]},
+                    {"settings": [1.], "unexpected": [2., 3.]},
+                    {"settings": [1.], "sensors": [True, 3.]},
+                    {"settings": [1.], "sensors": [float("inf"), 3.]}):
+        with pytest.raises((ValueError, EvaluationError)):
+            _prediction_values(package, model, invalid)
+
+    nested = {"features": [{"a": 1.}]}
+    paths, expected = package.data.flatten(nested)
+    model = SimpleNamespace(meta={"paths": paths})
+    assert _prediction_values(package, model, nested) == expected
+    with pytest.raises(EvaluationError, match="schema"):
+        _prediction_values(package, model, {"features": [1.]})

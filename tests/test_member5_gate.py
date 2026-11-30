@@ -369,6 +369,48 @@ def test_detailed_metrics_are_written_without_changing_gate(tmp_path, monkeypatc
     assert detailed.score == 0.72
 
 
+def test_group_and_fold_audits_reuse_models_with_identical_results(tmp_path, monkeypatch):
+    import numpy as np
+    from member5.evaluator import evaluate_checkpoint
+    from tests.test_member4_trainer import PACKAGES, load_case
+
+    model, train, active, ctx, _ = load_case(*PACKAGES[2])
+    val = ctx.eval_bundle
+    indices = np.flatnonzero(val.targets <= 200)[:6]
+    val = replace(val, features=val.features[indices], targets=val.targets[indices],
+                  sample_count=6, ids=tuple(val.ids[i] for i in indices),
+                  group_ids=("c", "b", "a", "a", "c", "b"))
+    model.params["b2"] += .02
+    path = tmp_path / "alternate.npz"
+    model.save(path)
+    candidate = candidate_model(train, active, path.read_bytes())
+    settings = gate_dict(metric_name="rmse", direction="minimize",
+                         robustness_audit={"enabled": True}, group_audit={"enabled": True})
+    calls = []
+    original_load = type(model).load
+
+    def counted(path):
+        calls.append(path)
+        return original_load(path)
+
+    monkeypatch.setattr(type(model), "load", staticmethod(counted))
+    reports = []
+    counts = []
+    for evaluator in (lambda path, data: evaluate_checkpoint(path, data), None):
+        gate = EvaluationGate(checkpoint_evaluator=evaluator)
+        gate.bind_round(ctx)
+        evidence = {}
+        gate._write_group_audit = lambda _, result: evidence.update(groups=result)
+        gate._write_robustness_audit = lambda _, result: evidence.update(folds=result)
+        calls.clear()
+        result = gate.evaluate_and_commit(train, candidate, active, settings, eval_bundle=val)
+        assert len(evidence["folds"]["folds"]) == 2 and len(evidence["groups"]["groups"]) == 3
+        reports.append((result.gate, result.reasons, result.candidate_metrics, evidence))
+        counts.append(len(calls))
+    assert reports[0] == reports[1]
+    assert counts == [14, 6]  # Four main evaluations, then two loads for the shared audits.
+
+
 def test_member5_config_registers_gate():
     config = load_config("configs/harness.member5.json")
     assert config.pipeline["evaluate_and_commit"] == "member5.evaluator:EvaluationGate"

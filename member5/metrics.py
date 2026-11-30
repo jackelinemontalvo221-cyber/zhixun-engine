@@ -196,6 +196,15 @@ def evaluate_checkpoint_details(
         raise EvaluationError("labeled validation data is required")
     package = import_baselines()
     model = package.model.Model.load(Path(checkpoint_path))
+    metrics, details = evaluate_model_details(model, bundle)
+    details["checkpoint_sha256"] = _file_sha256(Path(checkpoint_path))
+    return metrics, details
+
+
+def evaluate_model_details(model, bundle: StageBundle) -> tuple[dict[str, float], dict]:
+    """Compute the same metrics for an already loaded, read-only model."""
+    if bundle.targets is None:
+        raise EvaluationError("labeled validation data is required")
     if model.meta.get("task") != bundle.task_type:
         raise EvaluationError("checkpoint task does not match validation bundle")
     predictions = conditioning.predict(model, bundle.features)
@@ -223,7 +232,6 @@ def evaluate_checkpoint_details(
         {
             "task_id": bundle.task_id,
             "stage_id": bundle.stage_id,
-            "checkpoint_sha256": _file_sha256(Path(checkpoint_path)),
             "metrics": dict(metrics),
         }
     )

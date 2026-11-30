@@ -19,10 +19,16 @@ def fit_bearing_normalizer(features: np.ndarray) -> dict:
     x = np.asarray(features, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != 34 or not len(x):
         raise ValueError("bearing normalization requires 34 vibration features")
-    lower, center, upper = np.percentile(x, [25, 50, 75], axis=0)
+    # Compress amplitude and spectral-energy tails before estimating their
+    # location. Signed channels such as skewness use the same monotone map.
+    pivot = np.median(np.abs(x), axis=0)
+    pivot = np.where(pivot > 1e-8, pivot, np.maximum(pivot + x.std(axis=0), 1e-8))
+    compressed = np.arcsinh(x / pivot)
+    lower, center, upper = np.percentile(compressed, [25, 50, 75], axis=0)
     scale = (upper - lower) / 1.349
-    scale = np.where(scale > 1e-10, scale, np.maximum(x.std(axis=0), 1e-8))
-    return {"version": "bearing-asinh-v1", "center": center.tolist(), "scale": scale.tolist()}
+    scale = np.where(scale > 1e-10, scale, np.maximum(compressed.std(axis=0), 1e-8))
+    return {"version": "bearing-asinh-v2", "pivot": pivot.tolist(),
+            "center": center.tolist(), "scale": scale.tolist()}
 
 
 def _kmeans(settings: np.ndarray, clusters: int, seed: int = 42):
@@ -117,6 +123,10 @@ def model_inputs(model, features: np.ndarray) -> np.ndarray:
 
     x = np.asarray(features, dtype=np.float64)
     bearing = (getattr(model, "meta", {}) or {}).get("bearing_normalizer")
+    if bearing and bearing.get("version") == "bearing-asinh-v2":
+        compressed = np.arcsinh(x / np.asarray(bearing["pivot"]))
+        transformed = (compressed - np.asarray(bearing["center"])) / np.asarray(bearing["scale"])
+        return model.mean + model.scale * np.clip(transformed, -5.0, 5.0)
     if bearing and bearing.get("version") == "bearing-asinh-v1":
         transformed = np.arcsinh((x - np.asarray(bearing["center"])) / np.asarray(bearing["scale"]))
         return model.mean + model.scale * transformed

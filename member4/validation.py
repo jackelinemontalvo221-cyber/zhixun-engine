@@ -14,6 +14,11 @@ LATE_LIFE_MAX_RUL = 200
 TRAIN_RUL_HORIZON = 300
 
 
+def late_life_indices(targets, max_rul=LATE_LIFE_MAX_RUL):
+    targets = np.asarray(targets, dtype=np.float64).reshape(-1)
+    return np.flatnonzero((targets >= 0.0) & (targets <= max_rul))
+
+
 def late_life_bundle(
     bundle: StageBundle,
     *,
@@ -36,7 +41,7 @@ def late_life_bundle(
     targets = np.asarray(bundle.targets, dtype=np.float64).reshape(-1)
     if targets.shape != (bundle.sample_count,):
         raise ValueError("validation targets do not match sample_count")
-    selected = np.flatnonzero((targets >= 0.0) & (targets <= max_rul))
+    selected = late_life_indices(targets, max_rul)
     if not len(selected):
         raise ValueError(f"no validation rows have target <= {max_rul}")
     groups = tuple(bundle.group_ids[index] for index in selected)

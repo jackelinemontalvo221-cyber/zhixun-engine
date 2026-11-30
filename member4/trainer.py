@@ -14,7 +14,9 @@ import numpy as np
 
 from member4 import conditioning
 from member4.head_calibration import output_adjustment
-from member4.hidden_calibration import hidden_adjustment, lifecycle_adjustment, restrict_lifecycle_step
+from member4.hidden_calibration import (
+    CONSENSUS_STEP_SCALE, hidden_adjustment, lifecycle_adjustment, restrict_lifecycle_step,
+)
 from member4.policy import POLICIES, candidate_plans, policy_hints
 from member4.replay import load_buffer, update_buffer
 from member4.strategy import (
@@ -26,6 +28,7 @@ from member4.strategy import (
 from member4.validation import (
     LATE_LIFE_MAX_RUL,
     late_life_bundle,
+    late_life_indices,
 )
 from zhixun_harness.contracts import CandidateModel, now_utc
 from zhixun_harness.errors import BudgetExceeded, TrainingError
@@ -98,6 +101,17 @@ def _validation_metrics(model, bundle, *, predictions=None) -> dict[str, float]:
     if str(getattr(bundle, "task_id", "")) == "C" and bundle.task_type == "regression":
         metrics["nasa_score"] = nasa_asymmetric_score(bundle.targets, predictions)
     return metrics
+
+
+def _score_validation_views(model, inputs, full, validation, late_rows):
+    """Score both C horizons from one forward pass over one checkpoint."""
+    full_predictions = model.predict(inputs)
+    if late_rows is None:
+        return full_predictions, _validation_metrics(model, validation, predictions=full_predictions), None
+    predictions = full_predictions[late_rows]
+    late_metrics = _validation_metrics(model, validation, predictions=predictions)
+    full_metrics = _metric_scores(full.task_type, full.targets, full_predictions, full.classes)
+    return predictions, late_metrics, full_metrics
 
 
 def _regression_group_deltas(candidate, parent, bundle, metric_name, direction,
@@ -397,10 +411,18 @@ def _augment(x, y, mode: str):
     """Feature-level augmentation; labels and the input schema stay unchanged."""
     x = np.asarray(x)
     y = np.asarray(y)
-    if mode not in ("jitter", "scale", "both") or not len(x):
+    if not len(x):
         return x, y
     rng = np.random.default_rng(17)
     copies = []
+    if mode == "sensor_gain" and x.shape[1] == conditioning.A_FEATURE_COUNT:
+        # Features from the same gas sensor drift together. Fit the offset
+        # scale on the current training window only.
+        blocks = x.reshape(len(x), conditioning.A_BLOCKS, conditioning.A_BLOCK_SIZE)
+        shape = (len(x), conditioning.A_BLOCKS, 1)
+        gain = rng.uniform(0.85, 1.15, shape)
+        offset = rng.normal(0.0, 0.04, shape) * blocks.std(axis=0)
+        copies.append(((blocks * gain + offset).reshape(x.shape), y))
     if mode in ("jitter", "both"):
         scale = x.std(axis=0)
         scale[scale < 1e-9] = 1.0
@@ -634,7 +656,8 @@ class CandidateTrainer:
                 max_epochs=max_epochs,
                 new_fraction=new_fraction,
             )
-            epochs = sum(plan["max_epochs"] for plan in plans)
+            copies = {"jitter": 2, "scale": 2, "sensor_gain": 2, "both": 3}
+            epochs = sum(plan["max_epochs"] * copies.get(plan.get("augment"), 1) for plan in plans)
         else:
             epochs = int(params.get("epochs", 1))
 
@@ -869,10 +892,10 @@ class CandidateTrainer:
                         else np.concatenate((groups, selected_groups))
                     )
         if augment:
-            copies = 2 if augment == "both" else 1 if augment in ("jitter", "scale") else 0
+            original_count = len(train_y)
             train_x, train_y = _augment(train_x, train_y, str(augment))
-            if groups is not None and copies:
-                groups = np.concatenate([groups] * (1 + copies))
+            if groups is not None and len(train_y) > original_count:
+                groups = np.tile(groups, len(train_y) // original_count)
         if not len(train_x):
             raise TrainingError("training window is empty")
         return train_x, train_y, groups
@@ -937,7 +960,9 @@ class CandidateTrainer:
         if validation.task_id != bundle.task_id or validation.task_type != bundle.task_type:
             raise TrainingError("validation bundle does not match the training task")
         full_validation = validation
+        late_rows = None
         if str(validation.task_id) == "C" and validation.task_type == "regression":
+            late_rows = late_life_indices(full_validation.targets)
             validation = late_life_bundle(
                 validation,
                 max_rul=LATE_LIFE_MAX_RUL,
@@ -982,8 +1007,10 @@ class CandidateTrainer:
         budget.check_cpu(estimated_cpu)
 
         parent_model = import_baselines().model.Model.load(self.context.checkpoint_path)
-        parent_predictions = conditioning.predict(parent_model, validation.features)
-        parent_metrics = _validation_metrics(parent_model, validation, predictions=parent_predictions)
+        parent_inputs = conditioning.model_inputs(parent_model, full_validation.features)
+        parent_predictions, parent_metrics, parent_full_metrics = _score_validation_views(
+            parent_model, parent_inputs, full_validation, validation, late_rows)
+        del parent_inputs
         if (str(bundle.task_id) == "C" and max_candidates == 1 and max_epochs > 1
                 and (getattr(self.context, "round_index", None) or 0) > 1
                 and plans[0]["name"] == "condition-full-lifecycle"
@@ -1002,12 +1029,6 @@ class CandidateTrainer:
             plans = [{"name": "lifecycle-consensus", "action": "retrain_full", "max_epochs": 1,
                       "learning_rate": .0001, "weighting": "c_refresh_midlife",
                       "anchor_lambda": .001, "worst_penalty": .5}]
-        parent_full_metrics = (
-            _validation_metrics(parent_model, full_validation)
-            if str(validation.task_id) == "C"
-            and validation.task_type == "regression"
-            else None
-        )
         parent_score = float(parent_metrics[metric_name])
         parent_worst_batch = (
             _worst_batch_rmse(validation.targets, parent_predictions)
@@ -1124,6 +1145,8 @@ class CandidateTrainer:
                 # The active checkpoint may already carry a transform even
                 # when a light/replay plan does not fit a new one.
                 train_x = conditioning.model_inputs(model, train_x)
+                # Each plan owns its scaler. Only MLP weights change between epochs.
+                validation_inputs = conditioning.model_inputs(model, full_validation.features)
                 if plan.get("max_training_rul") is not None:
                     max_training_rul = int(plan["max_training_rul"])
                     horizon_rows = train_y <= max_training_rul
@@ -1211,6 +1234,7 @@ class CandidateTrainer:
                     )
                     total_row_epochs += len(epoch_x)
                     if plan["name"] == "lifecycle-consensus":
+                        trial["consensus_step_scale"] = CONSENSUS_STEP_SCALE
                         trial["retained_parameters"] = restrict_lifecycle_step(
                             parent_model, model, epoch_x, epoch_y
                         )
@@ -1218,23 +1242,11 @@ class CandidateTrainer:
                         snapshots.append(
                             {name: value.copy() for name, value in model.params.items()}
                         )
-                    predictions = conditioning.predict(model, validation.features)
-                    metrics = _metric_scores(
-                        validation.task_type,
-                        validation.targets,
-                        predictions,
-                        validation.classes,
-                    )
+                    predictions, metrics, full_metrics = _score_validation_views(
+                        model, validation_inputs, full_validation, validation, late_rows)
                     if metric_name not in metrics:
                         raise TrainingError(f"validation metric is missing: {metric_name}")
-                    if (
-                        str(validation.task_id) == "C"
-                        and validation.task_type == "regression"
-                    ):
-                        metrics["nasa_score"] = nasa_asymmetric_score(
-                            validation.targets, predictions
-                        )
-                        full_metrics = _validation_metrics(model, full_validation)
+                    if full_metrics is not None:
                         metrics["full_rmse"] = full_metrics["rmse"]
                         metrics["full_mae"] = full_metrics["mae"]
                     score = float(metrics[metric_name])
@@ -1323,27 +1335,11 @@ class CandidateTrainer:
                     swa_model = deepcopy(model)
                     swa_model.params = averaged
                     swa_model.validate()
-                    swa_predictions = conditioning.predict(
-                        swa_model, validation.features
-                    )
-                    swa_metrics = _metric_scores(
-                        validation.task_type,
-                        validation.targets,
-                        swa_predictions,
-                        validation.classes,
-                    )
+                    swa_predictions, swa_metrics, swa_full_metrics = _score_validation_views(
+                        swa_model, validation_inputs, full_validation, validation, late_rows)
                     if metric_name not in swa_metrics:
                         raise TrainingError(f"validation metric is missing: {metric_name}")
-                    if (
-                        str(validation.task_id) == "C"
-                        and validation.task_type == "regression"
-                    ):
-                        swa_metrics["nasa_score"] = nasa_asymmetric_score(
-                            validation.targets, swa_predictions
-                        )
-                        swa_full_metrics = _validation_metrics(
-                            swa_model, full_validation
-                        )
+                    if swa_full_metrics is not None:
                         swa_metrics["full_rmse"] = swa_full_metrics["rmse"]
                         swa_metrics["full_mae"] = swa_full_metrics["mae"]
                     swa_score = float(swa_metrics[metric_name])

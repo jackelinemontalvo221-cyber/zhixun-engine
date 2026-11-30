@@ -166,6 +166,30 @@ def _values(row: Mapping, keys: Sequence[str], number: int) -> list[float]:
     return values
 
 
+def _vector_layout(inputs, keys):
+    """Describe flat vectors only when concatenation exactly reproduces the schema."""
+    if not all(isinstance(v, (list, tuple)) for v in inputs.values()):
+        return ()
+    layout = [(name, len(inputs[name])) for name in sorted(inputs)]
+    paths = tuple(f"{name}[{i}]" for name, size in layout for i in range(size))
+    return layout if paths == keys else ()
+
+
+def vector_values(inputs, layout, *, array_types=(list, tuple)):
+    """Read finite numeric vectors only when the entire verified layout matches."""
+    if not layout or not isinstance(inputs, dict) or len(inputs) != len(layout):
+        return None
+    values = []
+    for name, size in layout:
+        column = inputs.get(name)
+        if not isinstance(column, array_types) or len(column) != size:
+            return None
+        values.extend(column)
+    if all(type(v) in (float, int) and math.isfinite(v) for v in values):
+        return values
+    return None
+
+
 def _forbidden(profile: StageProfile) -> set[str]:
     return {normalise_key(item) for item in (*DEFAULT_FORBIDDEN, *profile.forbidden_input_fields)}
 
@@ -238,6 +262,7 @@ def normalize_stage(raw: Mapping[str, bytes], profile: StageProfile | None = Non
     forbidden = _forbidden(profile)
     features = []
     checked_layouts: set = set()
+    vectors = ()
     for number, row in enumerate(feature_rows, 1):
         sample_id = row.get("id")
         if not isinstance(sample_id, str) or not sample_id:
@@ -249,11 +274,18 @@ def normalize_stage(raw: Mapping[str, bytes], profile: StageProfile | None = Non
         # once per distinct key layout: the check depends only on the key names.
         # On the platform's C projection (136k rows) ingestion was ~2/3 of a round.
         inputs = row.get("inputs")
+        values = vector_values(inputs, vectors)
+        if values is not None:
+            features.append(values)
+            ids.append(sample_id)
+            continue
         flat = flatten_inputs(inputs, number)
         layout = (tuple(inputs) if isinstance(inputs, dict) else (), tuple(flat))
         if layout not in checked_layouts:
             _check_forbidden(row, feature_keys, number, forbidden, flat=flat)
             checked_layouts.add(layout)
+        if number == 1:
+            vectors = _vector_layout(inputs, feature_keys)
         try:
             features.append([flat[key] for key in feature_keys])
         except KeyError as exc:
@@ -272,26 +304,26 @@ def normalize_stage(raw: Mapping[str, bytes], profile: StageProfile | None = Non
         label_rows = parse_jsonl(label_bytes, label_uri, max_rows, trusted=trusted)
         target_values = []
         group_values = []
-        label_ids = set()
+        label_positions = {}
         for number, row in enumerate(label_rows, 1):
             sample_id = row.get("id")
             if not isinstance(sample_id, str) or not sample_id:
                 _fail("label id must be a non-empty string", line=number, field="id")
-            if sample_id in label_ids:
+            if sample_id in label_positions:
                 _fail("duplicate label id", line=number, field="id", id=sample_id)
-            label_ids.add(sample_id)
+            label_positions[sample_id] = len(target_values)
             if sample_id not in seen:
                 _fail("label id is missing from the feature file", line=number, field="id", id=sample_id)
             if "answer" not in row:
                 _fail("label row is missing answer", line=number, field="answer")
             target_values.append(_target_value(row["answer"], profile, number))
             group_values.append(_group_value(row, profile, sample_id, number))
-        unknown = seen - label_ids
+        unknown = seen - label_positions.keys()
         if unknown:
             _fail("feature ids are missing from the label file", ids=sorted(unknown)[:10])
-        order = {sample_id: index for index, sample_id in enumerate(ids)}
-        target_values = [target_values[order[sample_id]] for sample_id in ids]
-        group_values = [group_values[order[sample_id]] for sample_id in ids]
+        if ids != list(label_positions):
+            target_values = [target_values[label_positions[sample_id]] for sample_id in ids]
+            group_values = [group_values[label_positions[sample_id]] for sample_id in ids]
         targets = np.asarray(target_values, dtype=np.int64 if profile.task_type == "classification" else np.float64)
         groups = group_values
 

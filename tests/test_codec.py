@@ -24,6 +24,29 @@ def test_flattens_nested_inputs():
     assert bundle.features.shape == (1, 2)
 
 
+def test_vector_rows_and_shuffled_labels_preserve_identity():
+    prof = profile(feature_count=3, feature_paths=("sensors[0]", "sensors[1]", "settings[0]"))
+    rows = [("one", {"sensors": [1, 2], "settings": [3]}),
+            ("two", {"settings": [7], "sensors": [4, 5.5]})]
+    labels = [{"id": "two", "answer": "y", "group": "b"},
+              {"id": "one", "answer": "x", "group": "a"}]
+    stage = normalize_stage(raw_stage(rows, prof, labels))
+    assert stage.features.tolist() == [[1, 2, 3], [4, 5.5, 7]]
+    assert stage.targets.tolist() == [0, 1] and stage.group_ids == ("a", "b")
+    ordered = normalize_stage(raw_stage(rows, prof, labels[::-1]))
+    assert stage.canonical_sha256 == ordered.canonical_sha256
+
+
+@pytest.mark.parametrize("changed", [
+    {"features": [False, 2]}, {"features": [1]}, {"features": [1, 2], "label": 1},
+    {"features": ["1", 2]}, {"features": [[1], 2]},
+])
+def test_vector_fast_path_preserves_row_checks(changed):
+    prof = profile(feature_paths=("features[0]", "features[1]"))
+    with pytest.raises(StageDataError):
+        normalize_stage(raw_stage([("one", {"features": [1, 2]}), ("two", changed)], prof))
+
+
 def test_rejects_duplicate_ids():
     with pytest.raises(StageDataError):
         normalize_stage(raw_stage([("s1", {"a": 1.0, "b": 2.0}), ("s1", {"a": 3.0, "b": 4.0})]))

@@ -168,8 +168,10 @@ def candidate_plans(
     new_fraction = min(1.0, max(0.0, float(new_fraction)))
     if key == "A":
         plans = [
-            {"name": "full-short", "action": "retrain_full", "max_epochs": min(1, max_epochs)},
-            {"name": "full-selected", "action": "retrain_full", "max_epochs": min(20, max_epochs)},
+            {"name": "full-short", "action": "retrain_full", "max_epochs": min(1, max_epochs),
+             "augment": "sensor_gain"},
+            {"name": "full-selected", "action": "retrain_full", "max_epochs": min(20, max_epochs),
+             "augment": "sensor_gain"},
             {
                 "name": "full-balanced",
                 "action": "retrain_full",
@@ -416,6 +418,10 @@ def candidate_plans(
             plan.setdefault("worst_penalty", 0.5)
 
     plans = collapse_plan_prefixes(plans)
+    if key == "A":
+        for plan in plans:
+            if plan.get("augment") == "sensor_gain" and plan["max_epochs"] >= 3:
+                plan.update(swa=True, swa_window=3)
     core = plans[:min(2, len(plans))]
     optional = plans[min(2, len(plans)):]
     if strategy_stats:

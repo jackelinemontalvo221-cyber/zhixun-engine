@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 import numpy as np
+from .codec import vector_values
 from .errors import EvaluationError
 
 
@@ -76,6 +77,26 @@ def _cached_model(package, path: Path):
     return model
 
 
+def _prediction_values(package, model, inputs):
+    layout = getattr(model, "_prediction_vectors", None)
+    values = vector_values(inputs, layout, array_types=list)
+    if values is not None:
+        return values
+    paths, values = package.data.flatten(inputs)
+    if paths != model.meta["paths"]:
+        raise EvaluationError("prediction feature schema differs from checkpoint")
+    if layout is None:
+        # Cache only layouts proved equivalent to the checkpoint by the official
+        # parser. Nested objects continue through the parser on every sample.
+        layout = ()
+        if isinstance(inputs, dict) and all(isinstance(v, list) for v in inputs.values()):
+            proposed = tuple((key, len(inputs[key])) for key in sorted(inputs))
+            if vector_values(inputs, proposed, array_types=list) is not None:
+                layout = proposed
+        model._prediction_vectors = layout
+    return values
+
+
 class OfficialPredictor:
     def predict(self, sample, model_dir):
         root = Path(model_dir).resolve()
@@ -92,32 +113,11 @@ class OfficialPredictor:
         model = _cached_model(package, path)
         if model.meta["task"] != sample.task:
             raise EvaluationError("prediction task mismatch")
-        if (
-            sample.task == "classification"
-            and model.meta.get("gas_sensor_normalizer")
-        ):
-            from member4.conditioning import predict as condition_predict
+        from member4.conditioning import predict as condition_predict
 
-            values = package.data.flatten(sample.inputs)[1]
-            probabilities = condition_predict(
-                model,
-                np.asarray([values], dtype=float),
-            )[0]
-            return [
-                {
-                    "label": label,
-                    "score": float(score),
-                }
-                for label, score in zip(model.meta["classes"], probabilities)
-            ]
-        if sample.task == "regression" and (
-            model.meta.get("condition_normalizer") or model.meta.get("bearing_normalizer")
-        ):
-            from member4.conditioning import predict as condition_predict
-
-            paths, values = package.data.flatten(sample.inputs)
-            if paths != model.meta["paths"]:
-                raise EvaluationError("prediction feature schema differs from checkpoint")
-            prediction = condition_predict(model, np.asarray([values], dtype=float))
-            return {"value": float(max(0.0, np.asarray(prediction).reshape(-1)[0]))}
-        return package.predict.predict(model, sample.inputs)["outputs"]
+        values = _prediction_values(package, model, sample.inputs)
+        output = condition_predict(model, np.asarray([values], dtype=float))[0]
+        if sample.task == "regression":
+            return {"value": float(output)}
+        return [{"label": label, "score": float(score)}
+                for label, score in zip(model.meta["classes"], output)]

@@ -4,8 +4,11 @@ from __future__ import annotations
 import numpy as np
 
 
+CONSENSUS_STEP_SCALE = 1.5
+
+
 def restrict_lifecycle_step(parent, model, train_x, train_y):
-    """Project one Adam epoch onto parameter directions shared by all three RUL bands."""
+    """Extend only steps that descend on all three training RUL bands at the parent."""
     # At the parent, the sign of residual * output derivative is the local
     # descent direction for squared error. Common positive scale factors cancel.
     sums = {key: np.zeros((3, *value.shape)) for key, value in parent.params.items()}
@@ -31,6 +34,7 @@ def restrict_lifecycle_step(parent, model, train_x, train_y):
     for key, before in parent.params.items():
         delta = model.params[key] - before
         keep = np.all(sums[key] * delta > 0, axis=0)
+        model.params[key][keep] = before[keep] + CONSENSUS_STEP_SCALE * delta[keep]
         kept += int(keep.sum())
         model.params[key][~keep] = before[~keep]
         # Frozen coordinates receive zero gradient during elapsed Adam steps.
